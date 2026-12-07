@@ -20,6 +20,7 @@ final class PosServiceProvider extends ServiceProvider
                 Route::post('/shifts/open', [PosController::class, 'openShift']);
                 Route::get('/shifts/{id}/summary', [PosController::class, 'shiftSummary']);
                 Route::post('/shifts/{id}/settle', [PosController::class, 'settleShift']);
+                Route::post('/sync-offline-batch', [PosController::class, 'syncOfflineBatch']);
             });
     }
 }

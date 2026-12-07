@@ -11,6 +11,7 @@ use ErpQu\Platform\Kernel\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
 /**
@@ -181,5 +182,29 @@ final class PosController
                 'bridge_outcomes' => $bridgeResults,
             ],
         ]);
+    }
+
+    /**
+     * Signs verified Tenant RLS Context with internal HMAC and forwards offline cashier batches
+     * directly to the high-throughput Rust `pos-sync-gateway` (`:8185`).
+     */
+    public function syncOfflineBatch(Request $request, TenantContext $ctx): JsonResponse
+    {
+        $data = $request->validate([
+            'warehouse_id' => ['nullable', 'uuid'],
+            'receipts' => ['required', 'array', 'min:1'],
+        ]);
+
+        $gatewayUrl = rtrim((string) env('POS_GATEWAY_URL', 'http://host.docker.internal:8185'), '/');
+        $secret = (string) env('INTERNAL_RPC_SHARED_SECRET', 'change_me_min_32_chars_internal_rpc_hmac_secret');
+
+        $res = Http::timeout(10)->acceptJson()->post("{$gatewayUrl}/api/v1/pos/sync-batch", [
+            'context' => $ctx->toRustRpcContext($secret),
+            'warehouse_id' => $data['warehouse_id'] ?? null,
+            'inventory_module_enabled' => $ctx->hasModuleOrBridge('bridge.pos_inventory'),
+            'receipts' => $data['receipts'],
+        ]);
+
+        return response()->json($res->json(), $res->status());
     }
 }
