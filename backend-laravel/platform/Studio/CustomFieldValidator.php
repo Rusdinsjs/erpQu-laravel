@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace ErpQu\Platform\Studio;
 
+use ErpQu\Platform\Kernel\BusinessRuleViolationException;
 use Illuminate\Support\Facades\DB;
-use InvalidArgumentException;
 
 /**
  * Clean-Core Metadata Custom Fields Validator (ERPNext DocType DNA).
@@ -41,7 +41,11 @@ final class CustomFieldValidator
                 if ($def->default_value !== null && $def->default_value !== '') {
                     $normalized[$key] = $this->castDefault((string) $def->default_value, $type);
                 } elseif ($required) {
-                    throw new InvalidArgumentException("Custom field '{$label}' ({$key}) is required.");
+                    throw new BusinessRuleViolationException(
+                        "Custom field '{$label}' ({$key}) is required.",
+                        'invalid_custom_field',
+                        ['field_key' => $key]
+                    );
                 } else {
                     continue;
                 }
@@ -68,26 +72,26 @@ final class CustomFieldValidator
         switch ($type) {
             case 'TEXT':
                 if (!is_string($val)) {
-                    throw new InvalidArgumentException("Custom field '{$label}' ({$key}) must be text.");
+                    throw new BusinessRuleViolationException("Custom field '{$label}' ({$key}) must be text.", 'invalid_custom_field', ['field_key' => $key]);
                 }
                 break;
 
             case 'NUMBER':
             case 'DECIMAL':
                 if (!is_numeric($val)) {
-                    throw new InvalidArgumentException("Custom field '{$label}' ({$key}) must be numeric.");
+                    throw new BusinessRuleViolationException("Custom field '{$label}' ({$key}) must be numeric.", 'invalid_custom_field', ['field_key' => $key]);
                 }
                 break;
 
             case 'BOOLEAN':
                 if (!is_bool($val)) {
-                    throw new InvalidArgumentException("Custom field '{$label}' ({$key}) must be boolean.");
+                    throw new BusinessRuleViolationException("Custom field '{$label}' ({$key}) must be boolean.", 'invalid_custom_field', ['field_key' => $key]);
                 }
                 break;
 
             case 'DATE':
                 if (!is_string($val) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $val)) {
-                    throw new InvalidArgumentException("Custom field '{$label}' ({$key}) must be YYYY-MM-DD.");
+                    throw new BusinessRuleViolationException("Custom field '{$label}' ({$key}) must be YYYY-MM-DD.", 'invalid_custom_field', ['field_key' => $key]);
                 }
                 break;
 
@@ -96,8 +100,10 @@ final class CustomFieldValidator
                 $opts = json_decode($optionsJson, true) ?: [];
                 $choices = $opts['choices'] ?? [];
                 if ($choices !== [] && (!is_string($val) || !in_array($val, $choices, true))) {
-                    throw new InvalidArgumentException(
-                        "Custom field '{$label}' ({$key}) must be one of: " . implode(', ', $choices)
+                    throw new BusinessRuleViolationException(
+                        "Custom field '{$label}' ({$key}) must be one of: " . implode(', ', $choices),
+                        'invalid_custom_field',
+                        ['field_key' => $key]
                     );
                 }
                 break;

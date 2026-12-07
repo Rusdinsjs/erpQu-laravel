@@ -56,6 +56,13 @@ final class LiveDualEngineKernelAndMasterTest extends TestCase
         );
         $adminDb->select('SELECT kernel.seed_indonesia_trading_preset(?::uuid, ?::uuid)', [$tenantId, $companyId]);
 
+        $directorRole = $adminDb->selectOne("SELECT id FROM kernel.roles WHERE tenant_id = ?::uuid AND code = 'DIRECTOR'", [$tenantId]);
+        $staffRole = $adminDb->selectOne("SELECT id FROM kernel.roles WHERE tenant_id = ?::uuid AND code = 'OPERATIONS_STAFF'", [$tenantId]);
+        $adminDb->insert(
+            'INSERT INTO kernel.user_role_scopes (tenant_id, user_id, role_id, company_id, branch_id) VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, NULL), (?::uuid, ?::uuid, ?::uuid, ?::uuid, NULL)',
+            [$tenantId, $approverId, $directorRole->id, $companyId, $tenantId, $creatorId, $staffRole->id, $companyId]
+        );
+
         // Start with ONLY `inventory` licensed (Accounting NOT active yet)
         $adminDb->insert(
             "INSERT INTO kernel.tenant_modules (tenant_id, company_id, module_code, is_enabled) VALUES (?::uuid, ?::uuid, 'inventory', TRUE)",

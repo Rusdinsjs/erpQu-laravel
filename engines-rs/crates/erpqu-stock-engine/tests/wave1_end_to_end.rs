@@ -302,7 +302,7 @@ async fn test_wave1_end_to_end_rls_multiuom_perpetual_gl_and_backfill() {
     .unwrap();
 
     let (backfilled_vouchers, backfilled_gl) =
-        backfill_invoicing_history_in_tx(&mut tx_a, date_dec5, date_dec6)
+        backfill_invoicing_history_in_tx(&mut tx_a, date_dec5, date_dec6, true, false)
             .await
             .expect("backfill lite invoicing to GL");
     assert_eq!(backfilled_vouchers, 1);
@@ -349,11 +349,11 @@ async fn test_wave1_end_to_end_rls_multiuom_perpetual_gl_and_backfill() {
         .await
         .expect("post backdated GR");
 
-    // Verify backdated queue caught it & run reposting!
+    // Verify backdated queue caught it & run 100% Append-Only Reposting WITH automatic COGS GL adjustment!
     // Chronological replay: Dec 4 (+400 @ 4000) + Dec 5 (+400 @ 3000) => 800 @ 3,500 avg -> Dec 6 (-120 @ 3,500) => 680 @ 3,500 = Rp 2,380,000!
-    let (reposted_items, reposted_rows) = run_valuation_repost_in_tx(&mut tx_a, 10)
+    let (reposted_items, reposted_rows) = run_valuation_repost_in_tx(&mut tx_a, 10, true)
         .await
-        .expect("execute valuation reposting");
+        .expect("execute append-only valuation reposting with GL adjustment");
     assert_eq!(reposted_items, 1);
     assert_eq!(reposted_rows, 3);
 
@@ -367,6 +367,34 @@ async fn test_wave1_end_to_end_rls_multiuom_perpetual_gl_and_backfill() {
     assert_eq!(final_qty, dec!(680));
     assert_eq!(final_avg, dec!(3500));
     assert_eq!(final_val, dec!(2380000));
+
+    // Verify 100% Append-Only Reconciliation: SUM(SLE.stock_value_diff) == stock_balances.stock_value == GL INVENTORY_ASSET!
+    let (sle_val_sum,): (Decimal,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(stock_value_diff), 0) FROM inventory.stock_ledger_entries WHERE item_id = $1",
+    )
+    .bind(item_id)
+    .fetch_one(&mut *tx_a.tx)
+    .await
+    .unwrap();
+    assert_eq!(sle_val_sum, dec!(2380000));
+
+    let (gl_inv_balance,): (Decimal,) = sqlx::query_as(
+        r#"
+        SELECT COALESCE(SUM(gl.debit - gl.credit), 0)
+        FROM accounting.gl_entries gl
+        JOIN accounting.chart_of_accounts c ON c.id = gl.account_id
+        WHERE gl.company_id = $1 AND c.account_role = 'INVENTORY_ASSET'
+        "#,
+    )
+    .bind(company_a)
+    .fetch_one(&mut *tx_a.tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        gl_inv_balance,
+        dec!(2380000),
+        "Sub-Ledger vs GL Inventory Asset MUST be 100% reconciled (0.0000 variance) after backdated repost!"
+    );
 
     // Verify total Double-Entry GL Balance across entire Tenant A company: Sum(Debit) == Sum(Credit)
     let (sum_debit, sum_credit): (Decimal, Decimal) = sqlx::query_as(

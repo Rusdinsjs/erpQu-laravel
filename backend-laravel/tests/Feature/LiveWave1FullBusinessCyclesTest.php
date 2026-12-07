@@ -46,6 +46,13 @@ final class LiveWave1FullBusinessCyclesTest extends TestCase
         );
         $adminDb->select('SELECT kernel.seed_indonesia_trading_preset(?::uuid, ?::uuid)', [$tenantId, $companyId]);
 
+        $directorRole = $adminDb->selectOne("SELECT id FROM kernel.roles WHERE tenant_id = ?::uuid AND code = 'DIRECTOR'", [$tenantId]);
+        $staffRole = $adminDb->selectOne("SELECT id FROM kernel.roles WHERE tenant_id = ?::uuid AND code = 'OPERATIONS_STAFF'", [$tenantId]);
+        $adminDb->insert(
+            'INSERT INTO kernel.user_role_scopes (tenant_id, user_id, role_id, company_id, branch_id) VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, NULL), (?::uuid, ?::uuid, ?::uuid, ?::uuid, NULL)',
+            [$tenantId, $directorId, $directorRole->id, $companyId, $tenantId, $staffId, $staffRole->id, $companyId]
+        );
+
         // Initially enable ONLY `sales` + `invoicing` (SME Tier — NO `accounting` yet!)
         foreach (['sales', 'invoicing'] as $m) {
             $adminDb->insert(
@@ -153,7 +160,8 @@ final class LiveWave1FullBusinessCyclesTest extends TestCase
 
         $this->withHeaders($directorHeaders)
             ->postJson("/api/v1/invoicing/invoices/{$billId}/post")
-            ->assertStatus(500); // Blocked by 3-Way Match QTY_EXCEEDS_RECEIPT
+            ->assertStatus(422)
+            ->assertJsonPath('error', 'three_way_match_failed'); // Blocked by 3-Way Match QTY_EXCEEDS_RECEIPT
 
         // Receive Goods via Bridge (`bridge.procure_inventory`) & Post via Rust!
         $grId = (string) $this->withHeaders($staffHeaders)

@@ -6,8 +6,11 @@ namespace ErpQu\Modules\Accounting\Http;
 
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use ErpQu\Platform\Kernel\AuditLogger;
+use ErpQu\Platform\Kernel\Pagination;
 use ErpQu\Platform\Kernel\RustEngineClient;
 use ErpQu\Platform\Kernel\TenantContext;
+use ErpQu\Platform\Kernel\TenantDb;
 use ErpQu\Platform\Workflow\WorkflowEngineService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,14 +24,40 @@ use Illuminate\Support\Str;
  */
 final class AccountingController
 {
-    public function listChartOfAccounts(TenantContext $ctx): JsonResponse
+    public function listChartOfAccounts(Request $request, TenantContext $ctx): JsonResponse
     {
-        $rows = DB::select(
-            'SELECT id, parent_id, code, name, root_type, account_role, is_group, is_frozen, is_active FROM accounting.chart_of_accounts WHERE company_id = ?::uuid ORDER BY code',
-            [$ctx->companyId]
-        );
+        $pg = Pagination::fromRequest($request, 100, 500);
+        $rootType = trim((string) $request->query('root_type', ''));
 
-        return response()->json(['data' => $rows]);
+        [$rows, $total] = TenantDb::transaction($ctx, static function () use ($ctx, $pg, $rootType): array {
+            $where = 'WHERE company_id = ?::uuid';
+            $params = [$ctx->companyId];
+            if ($rootType !== '') {
+                $where .= ' AND root_type = ?';
+                $params[] = $rootType;
+            }
+            if ($pg['search'] !== '') {
+                $where .= ' AND (code ILIKE ? OR name ILIKE ?)';
+                $like = '%' . $pg['search'] . '%';
+                $params[] = $like;
+                $params[] = $like;
+            }
+
+            $countRow = DB::selectOne("SELECT COUNT(*) AS cnt FROM accounting.chart_of_accounts {$where}", $params);
+            $total = (int) ($countRow->cnt ?? 0);
+
+            $rows = DB::select(
+                "SELECT id, parent_id, code, name, root_type, account_role, is_group, is_frozen, is_active FROM accounting.chart_of_accounts {$where} ORDER BY code LIMIT ? OFFSET ?",
+                array_merge($params, [$pg['per_page'], $pg['offset']])
+            );
+
+            return [$rows, $total];
+        });
+
+        return response()->json([
+            'data' => $rows,
+            'meta' => Pagination::meta($pg['page'], $pg['per_page'], $total),
+        ]);
     }
 
     public function createAccount(Request $request, TenantContext $ctx): JsonResponse
@@ -42,30 +71,42 @@ final class AccountingController
             'is_group' => ['boolean'],
         ]);
 
-        $row = DB::selectOne(
-            <<<'SQL'
-            INSERT INTO accounting.chart_of_accounts (tenant_id, company_id, parent_id, code, name, root_type, account_role, is_group)
-            VALUES (?::uuid, ?::uuid, NULLIF(?, '')::uuid, ?, ?, ?, ?, ?)
-            RETURNING id, code, name, root_type, account_role, is_group
-            SQL,
-            [
-                $ctx->tenantId,
-                $ctx->companyId,
-                $data['parent_id'] ?? '',
-                $data['code'],
-                $data['name'],
-                $data['root_type'],
-                $data['account_role'] ?? 'GENERAL',
-                $data['is_group'] ?? false,
-            ]
-        );
+        $row = TenantDb::transaction($ctx, static function () use ($data, $ctx): ?object {
+            $created = DB::selectOne(
+                <<<'SQL'
+                INSERT INTO accounting.chart_of_accounts (tenant_id, company_id, parent_id, code, name, root_type, account_role, is_group)
+                VALUES (?::uuid, ?::uuid, NULLIF(?, '')::uuid, ?, ?, ?, ?, ?)
+                RETURNING id, code, name, root_type, account_role, is_group
+                SQL,
+                [
+                    $ctx->tenantId,
+                    $ctx->companyId,
+                    $data['parent_id'] ?? '',
+                    $data['code'],
+                    $data['name'],
+                    $data['root_type'],
+                    $data['account_role'] ?? 'GENERAL',
+                    $data['is_group'] ?? false,
+                ]
+            );
+
+            if ($created !== null) {
+                AuditLogger::recordInTx($ctx, 'CREATED', 'accounting.coa', (string) $created->id, [
+                    'code' => $created->code,
+                    'name' => $created->name,
+                    'root_type' => $created->root_type,
+                ]);
+            }
+
+            return $created;
+        });
 
         return response()->json(['data' => $row], 201);
     }
 
     public function listDeterminationRules(TenantContext $ctx): JsonResponse
     {
-        $rows = DB::select(
+        $rows = TenantDb::transaction($ctx, static fn (): array => DB::select(
             <<<'SQL'
             SELECT
                 r.id, r.event_key, r.branch_id, r.warehouse_id, r.item_category_id,
@@ -77,7 +118,7 @@ final class AccountingController
             ORDER BY r.event_key, c.code
             SQL,
             [$ctx->companyId]
-        );
+        ));
 
         return response()->json(['data' => $rows]);
     }
@@ -94,27 +135,38 @@ final class AccountingController
             'payment_method' => ['nullable', 'string', 'max:40'],
         ]);
 
-        $row = DB::selectOne(
-            <<<'SQL'
-            INSERT INTO accounting.account_determination_rules (
-                tenant_id, company_id, event_key, branch_id, warehouse_id,
-                item_category_id, partner_group, payment_method, target_account_id
-            )
-            VALUES (?::uuid, ?::uuid, ?, NULLIF(?, '')::uuid, NULLIF(?, '')::uuid, NULLIF(?, '')::uuid, ?, ?, ?::uuid)
-            RETURNING id, event_key, target_account_id
-            SQL,
-            [
-                $ctx->tenantId,
-                $ctx->companyId,
-                $data['event_key'],
-                $data['branch_id'] ?? '',
-                $data['warehouse_id'] ?? '',
-                $data['item_category_id'] ?? '',
-                $data['partner_group'] ?? null,
-                $data['payment_method'] ?? null,
-                $data['target_account_id'],
-            ]
-        );
+        $row = TenantDb::transaction($ctx, static function () use ($data, $ctx): ?object {
+            $created = DB::selectOne(
+                <<<'SQL'
+                INSERT INTO accounting.account_determination_rules (
+                    tenant_id, company_id, event_key, branch_id, warehouse_id,
+                    item_category_id, partner_group, payment_method, target_account_id
+                )
+                VALUES (?::uuid, ?::uuid, ?, NULLIF(?, '')::uuid, NULLIF(?, '')::uuid, NULLIF(?, '')::uuid, ?, ?, ?::uuid)
+                RETURNING id, event_key, target_account_id
+                SQL,
+                [
+                    $ctx->tenantId,
+                    $ctx->companyId,
+                    $data['event_key'],
+                    $data['branch_id'] ?? '',
+                    $data['warehouse_id'] ?? '',
+                    $data['item_category_id'] ?? '',
+                    $data['partner_group'] ?? null,
+                    $data['payment_method'] ?? null,
+                    $data['target_account_id'],
+                ]
+            );
+
+            if ($created !== null) {
+                AuditLogger::recordInTx($ctx, 'CREATED', 'accounting.determination_rule', (string) $created->id, [
+                    'event_key' => $created->event_key,
+                    'target_account_id' => $created->target_account_id,
+                ]);
+            }
+
+            return $created;
+        });
 
         return response()->json(['data' => $row], 201);
     }
@@ -137,7 +189,7 @@ final class AccountingController
 
         $journalId = (string) Str::uuid7();
 
-        [$voucherNo, $rustLines] = DB::transaction(function () use ($data, $ctx, $workflow, $journalId): array {
+        [$voucherNo, $rustLines] = TenantDb::transaction($ctx, static function () use ($data, $ctx, $workflow, $journalId): array {
             $voucherNo = $workflow->nextDocumentNumber($ctx, 'accounting.journal', 'JV/{YYYY}{MM}/');
             $dSum = BigDecimal::zero();
             $cSum = BigDecimal::zero();
@@ -212,6 +264,11 @@ final class AccountingController
             'lines' => $rustLines,
         ]);
 
+        AuditLogger::record($ctx, 'POSTED', 'accounting.journal', $journalId, [
+            'voucher_no' => $voucherNo,
+            'posting_date' => $data['posting_date'],
+        ]);
+
         return response()->json(['data' => $glOut], 201);
     }
 
@@ -220,7 +277,7 @@ final class AccountingController
         $fromDate = (string) $request->query('from_date', '2000-01-01');
         $toDate = (string) $request->query('to_date', '2099-12-31');
 
-        $rows = DB::select(
+        $rows = TenantDb::transaction($ctx, static fn (): array => DB::select(
             <<<'SQL'
             SELECT
                 c.id AS account_id,
@@ -242,7 +299,7 @@ final class AccountingController
             ORDER BY c.code ASC
             SQL,
             [$fromDate, $toDate, $ctx->companyId]
-        );
+        ));
 
         $grandDebit = BigDecimal::zero();
         $grandCredit = BigDecimal::zero();

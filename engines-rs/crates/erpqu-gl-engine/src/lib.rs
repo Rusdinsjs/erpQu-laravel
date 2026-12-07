@@ -1,5 +1,5 @@
 //! ErpQu Batch `UNNEST` General Ledger Posting, SAP-Style Account Determination Matrix,
-//! Exact Reversal, and Historical Invoicing-Lite-to-GL Backfill Engine.
+//! Atomic Invoice/Payment Posting, Exact Reversal, and Historical Invoicing-Lite-to-GL Backfill Engine.
 
 use chrono::NaiveDate;
 use erpqu_db_rls::{RlsGuardError, RlsTransaction};
@@ -19,10 +19,14 @@ pub enum GlEngineError {
     EmptyPostingLines,
     #[error("Line cannot have negative debit ({debit}) or credit ({credit})")]
     NegativeAmount { debit: Decimal, credit: Decimal },
+    #[error("Single GL line cannot have both positive debit ({debit}) and positive credit ({credit})")]
+    BothDebitAndCreditOnSameLine { debit: Decimal, credit: Decimal },
     #[error("Unbalanced journal entry: sum(debit)={debit} != sum(credit)={credit}")]
     UnbalancedJournal { debit: Decimal, credit: Decimal },
     #[error("No Account Determination Rule matched event '{event_key}' for company {company_id}")]
     AccountDeterminationMissing { company_id: Uuid, event_key: String },
+    #[error("No open accounting period configured for posting date {0}")]
+    PeriodNotFound(NaiveDate),
     #[error("Accounting period for date {0} is closed or permanently locked")]
     ClosedAccountingPeriod(NaiveDate),
     #[error("Chart of Account {0} does not exist in company")]
@@ -31,6 +35,20 @@ pub enum GlEngineError {
     AccountNotPostable(Uuid),
     #[error("No original GL entries found to reverse for voucher ({doctype}, {voucher_id})")]
     NothingToReverse { doctype: String, voucher_id: Uuid },
+    #[error("Document ({doctype}, {id}) not found in company")]
+    DocumentNotFound { doctype: String, id: Uuid },
+    #[error("Document {doctype} {doc_no} cannot be posted from status '{status}'")]
+    InvalidDocumentStatus {
+        doctype: String,
+        doc_no: String,
+        status: String,
+    },
+    #[error("Payment allocation ({allocated}) exceeds invoice {invoice_id} outstanding ({outstanding})")]
+    AllocationExceedsOutstanding {
+        invoice_id: Uuid,
+        allocated: Decimal,
+        outstanding: Decimal,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,8 +87,18 @@ pub struct GlPostingOutput {
     pub total_base_amount: Decimal,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentGlPostingSummary {
+    pub document_id: Uuid,
+    pub document_no: String,
+    pub new_status: String,
+    pub gl_posted: bool,
+    pub gl_entry_ids: Vec<Uuid>,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct AccountRuleRow {
+    id: Uuid,
     event_key: String,
     branch_id: Option<Uuid>,
     warehouse_id: Option<Uuid>,
@@ -125,7 +153,7 @@ fn score_determination_rule(rule: &AccountRuleRow, q: &DeterminationQuery) -> Op
     Some(score)
 }
 
-/// Checks that `posting_date` does not fall inside a CLOSED or PERMANENTLY_CLOSED accounting period.
+/// Fail-closed Fiscal Period Gate: `posting_date` MUST fall inside an `OPEN` accounting period.
 pub async fn assert_open_period_in_tx(
     rls_tx: &mut RlsTransaction<'_>,
     posting_date: NaiveDate,
@@ -143,12 +171,11 @@ pub async fn assert_open_period_in_tx(
     .fetch_optional(&mut *rls_tx.tx)
     .await?;
 
-    if let Some((status,)) = status_opt {
-        if status == "CLOSED" || status == "PERMANENTLY_CLOSED" {
-            return Err(GlEngineError::ClosedAccountingPeriod(posting_date));
-        }
+    match status_opt {
+        Some((status,)) if status == "OPEN" => Ok(()),
+        Some(_) => Err(GlEngineError::ClosedAccountingPeriod(posting_date)),
+        None => Err(GlEngineError::PeriodNotFound(posting_date)),
     }
-    Ok(())
 }
 
 /// Atomically resolves accounts, validates COA & fiscal period in batch (zero N+1 queries),
@@ -168,8 +195,32 @@ pub async fn post_accounting_voucher_in_tx(
         return Err(GlEngineError::EmptyPostingLines);
     }
 
-    // 1. Fiscal Period Gate
+    // 1. Fail-Closed Fiscal Period Gate
     assert_open_period_in_tx(rls_tx, cmd.posting_date).await?;
+
+    // Guard manual Journal Vouchers against double-posting with distinct idempotency keys
+    if cmd.voucher_doctype == "accounting.journal" {
+        let jv_opt: Option<(String, String)> = sqlx::query_as(
+            "SELECT voucher_no, status FROM accounting.journal_vouchers WHERE company_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(rls_tx.ctx.company_id)
+        .bind(cmd.voucher_id)
+        .fetch_optional(&mut *rls_tx.tx)
+        .await?;
+
+        let (jv_no, jv_status) = jv_opt.ok_or_else(|| GlEngineError::DocumentNotFound {
+            doctype: "accounting.journal".to_string(),
+            id: cmd.voucher_id,
+        })?;
+
+        if jv_status != "DRAFT" && jv_status != "SUBMITTED" {
+            return Err(GlEngineError::InvalidDocumentStatus {
+                doctype: "accounting.journal".to_string(),
+                doc_no: jv_no,
+                status: jv_status,
+            });
+        }
+    }
 
     // 2. Batch-fetch SAP Account Determination Rules for all needed event keys (1 SQL query)
     let needed_events: Vec<String> = cmd
@@ -186,10 +237,11 @@ pub async fn post_accounting_voucher_in_tx(
         let fetched_rules: Vec<AccountRuleRow> = sqlx::query_as(
             r#"
             SELECT
-                event_key, branch_id, warehouse_id, item_category_id,
+                id, event_key, branch_id, warehouse_id, item_category_id,
                 partner_group, payment_method, target_account_id, default_cost_center
             FROM accounting.account_determination_rules
             WHERE company_id = $1 AND is_active = TRUE AND event_key = ANY($2)
+            ORDER BY id ASC
             "#,
         )
         .bind(rls_tx.ctx.company_id)
@@ -230,6 +282,12 @@ pub async fn post_accounting_voucher_in_tx(
                 credit: line.credit_tx,
             });
         }
+        if line.debit_tx > Decimal::ZERO && line.credit_tx > Decimal::ZERO {
+            return Err(GlEngineError::BothDebitAndCreditOnSameLine {
+                debit: line.debit_tx,
+                credit: line.credit_tx,
+            });
+        }
         if line.debit_tx == Decimal::ZERO && line.credit_tx == Decimal::ZERO {
             continue;
         }
@@ -244,16 +302,16 @@ pub async fn post_accounting_voucher_in_tx(
                 }
             })?;
 
-            let best = candidates
+            // Highest specificity score wins; deterministic tie-break by lowest rule UUID
+            candidates
                 .iter()
                 .filter_map(|r| score_determination_rule(r, line).map(|s| (s, r)))
-                .max_by_key(|(s, _)| *s)
+                .max_by(|(s1, r1), (s2, r2)| s1.cmp(s2).then_with(|| r2.id.cmp(&r1.id)))
                 .map(|(_, r)| (r.target_account_id, r.default_cost_center))
                 .ok_or_else(|| GlEngineError::AccountDeterminationMissing {
                     company_id: rls_tx.ctx.company_id,
                     event_key: line.event_key.clone(),
-                })?;
-            best
+                })?
         };
 
         let rate = if line.exchange_rate <= Decimal::ZERO {
@@ -300,7 +358,7 @@ pub async fn post_accounting_voucher_in_tx(
         });
     }
 
-    // 5. Single-Query Batch COA Validation inside `tx` (Eliminates legacy N+1 & TOCTOU race!)
+    // 5. Single-Query Batch COA Validation inside `tx`
     let account_vec: Vec<Uuid> = distinct_accounts.into_iter().collect();
     let coa_rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
         r#"
@@ -330,7 +388,7 @@ pub async fn post_accounting_voucher_in_tx(
         }
     }
 
-    // 6. Single-Query Batch `UNNEST` Insert into Partitioned `accounting.gl_entries`
+    // 6. Single-Query Batch `UNNEST` Insert into Append-Only Partitioned `accounting.gl_entries`
     let n = prepared.len();
     let mut col_branch = Vec::with_capacity(n);
     let mut col_cc = Vec::with_capacity(n);
@@ -411,26 +469,29 @@ pub async fn post_accounting_voucher_in_tx(
     .fetch_all(&mut *rls_tx.tx)
     .await?;
 
-    // Flip `gl_posted = TRUE` if the source voucher belongs to Invoicing or Journal Vouchers
+    // Flip `gl_posted = TRUE` scoped strictly by `company_id`
     match cmd.voucher_doctype.as_str() {
         "invoicing.invoice" => {
-            sqlx::query("UPDATE invoicing.invoices SET gl_posted = TRUE WHERE id = $1")
+            sqlx::query("UPDATE invoicing.invoices SET gl_posted = TRUE WHERE company_id = $2 AND id = $1")
                 .bind(cmd.voucher_id)
+                .bind(rls_tx.ctx.company_id)
                 .execute(&mut *rls_tx.tx)
                 .await?;
         }
         "invoicing.payment" => {
-            sqlx::query("UPDATE invoicing.payment_entries SET gl_posted = TRUE WHERE id = $1")
+            sqlx::query("UPDATE invoicing.payment_entries SET gl_posted = TRUE WHERE company_id = $2 AND id = $1")
                 .bind(cmd.voucher_id)
+                .bind(rls_tx.ctx.company_id)
                 .execute(&mut *rls_tx.tx)
                 .await?;
         }
         "accounting.journal" => {
             sqlx::query(
-                "UPDATE accounting.journal_vouchers SET status = 'POSTED', posted_by = $2, posted_at = NOW() WHERE id = $1",
+                "UPDATE accounting.journal_vouchers SET status = 'POSTED', posted_by = $2, posted_at = NOW() WHERE company_id = $3 AND id = $1",
             )
             .bind(cmd.voucher_id)
             .bind(rls_tx.ctx.actor_user_id)
+            .bind(rls_tx.ctx.company_id)
             .execute(&mut *rls_tx.tx)
             .await?;
         }
@@ -460,6 +521,745 @@ pub async fn post_accounting_voucher_in_tx(
         .await?;
 
     Ok(output)
+}
+
+#[derive(Debug, Clone)]
+struct InvoiceAccountingRow {
+    branch_id: Uuid,
+    invoice_direction: String,
+    invoice_kind: String,
+    partner_id: Uuid,
+    partner_group: String,
+    currency: String,
+    exchange_rate: Decimal,
+    subtotal: Decimal,
+    discount_total: Decimal,
+    tax_total: Decimal,
+    grand_total: Decimal,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_det_line(
+    event_key: &str,
+    branch_id: Uuid,
+    partner_group: Option<String>,
+    payment_method: Option<String>,
+    party_type: Option<&str>,
+    party_id: Option<Uuid>,
+    currency: &str,
+    exchange_rate: Decimal,
+    debit_tx: Decimal,
+    credit_tx: Decimal,
+) -> DeterminationQuery {
+    DeterminationQuery {
+        event_key: event_key.to_string(),
+        explicit_account_id: None,
+        branch_id: Some(branch_id),
+        warehouse_id: None,
+        item_category_id: None,
+        partner_group,
+        payment_method,
+        cost_center_id: None,
+        party_type: party_type.map(ToString::to_string),
+        party_id,
+        currency: currency.to_string(),
+        exchange_rate,
+        debit_tx,
+        credit_tx,
+    }
+}
+
+/// Builds balanced SAP Account Determination lines for AR/AP Invoices, Credit Notes, and Debit Notes.
+/// Properly distinguishes GR/IR Clearing (Perpetual Inventory P2P) vs Purchase Expense (Non-Inventory / Services).
+fn build_invoice_gl_lines(
+    inv: &InvoiceAccountingRow,
+    use_grir_clearing: bool,
+) -> Vec<DeterminationQuery> {
+    let net_base = (inv.subtotal - inv.discount_total).max(Decimal::ZERO);
+    let is_credit_note = inv.invoice_kind == "CREDIT_NOTE";
+    let mut lines = Vec::new();
+
+    if inv.invoice_direction == "AR_SALES" {
+        if is_credit_note {
+            // AR Credit Note REVERSES standard sales recognition
+            lines.push(make_det_line(
+                "SALES_REVENUE",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                None,
+                None,
+                &inv.currency,
+                inv.exchange_rate,
+                net_base,
+                Decimal::ZERO,
+            ));
+            if inv.tax_total > Decimal::ZERO {
+                lines.push(make_det_line(
+                    "OUTPUT_TAX",
+                    inv.branch_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &inv.currency,
+                    inv.exchange_rate,
+                    inv.tax_total,
+                    Decimal::ZERO,
+                ));
+            }
+            lines.push(make_det_line(
+                "AR_CONTROL",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                Some("CUSTOMER"),
+                Some(inv.partner_id),
+                &inv.currency,
+                inv.exchange_rate,
+                Decimal::ZERO,
+                inv.grand_total,
+            ));
+        } else {
+            lines.push(make_det_line(
+                "AR_CONTROL",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                Some("CUSTOMER"),
+                Some(inv.partner_id),
+                &inv.currency,
+                inv.exchange_rate,
+                inv.grand_total,
+                Decimal::ZERO,
+            ));
+            lines.push(make_det_line(
+                "SALES_REVENUE",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                None,
+                None,
+                &inv.currency,
+                inv.exchange_rate,
+                Decimal::ZERO,
+                net_base,
+            ));
+            if inv.tax_total > Decimal::ZERO {
+                lines.push(make_det_line(
+                    "OUTPUT_TAX",
+                    inv.branch_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &inv.currency,
+                    inv.exchange_rate,
+                    Decimal::ZERO,
+                    inv.tax_total,
+                ));
+            }
+        }
+    } else {
+        let debit_event = if use_grir_clearing {
+            "GRIR_CLEARING"
+        } else {
+            "PURCHASE_EXPENSE"
+        };
+
+        if is_credit_note {
+            // AP Credit Note (Vendor Return / Rebate) REVERSES AP Payable & GR/IR/Expense
+            lines.push(make_det_line(
+                "AP_CONTROL",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                Some("VENDOR"),
+                Some(inv.partner_id),
+                &inv.currency,
+                inv.exchange_rate,
+                inv.grand_total,
+                Decimal::ZERO,
+            ));
+            lines.push(make_det_line(
+                debit_event,
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                None,
+                None,
+                &inv.currency,
+                inv.exchange_rate,
+                Decimal::ZERO,
+                net_base,
+            ));
+            if inv.tax_total > Decimal::ZERO {
+                lines.push(make_det_line(
+                    "INPUT_TAX",
+                    inv.branch_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &inv.currency,
+                    inv.exchange_rate,
+                    Decimal::ZERO,
+                    inv.tax_total,
+                ));
+            }
+        } else {
+            lines.push(make_det_line(
+                debit_event,
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                None,
+                None,
+                &inv.currency,
+                inv.exchange_rate,
+                net_base,
+                Decimal::ZERO,
+            ));
+            if inv.tax_total > Decimal::ZERO {
+                lines.push(make_det_line(
+                    "INPUT_TAX",
+                    inv.branch_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &inv.currency,
+                    inv.exchange_rate,
+                    inv.tax_total,
+                    Decimal::ZERO,
+                ));
+            }
+            lines.push(make_det_line(
+                "AP_CONTROL",
+                inv.branch_id,
+                Some(inv.partner_group.clone()),
+                None,
+                Some("VENDOR"),
+                Some(inv.partner_id),
+                &inv.currency,
+                inv.exchange_rate,
+                Decimal::ZERO,
+                inv.grand_total,
+            ));
+        }
+    }
+
+    lines
+}
+
+async fn invoice_has_stock_lines(
+    rls_tx: &mut RlsTransaction<'_>,
+    invoice_id: Uuid,
+) -> Result<bool, GlEngineError> {
+    let (has_stock,): (bool,) = sqlx::query_as(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM invoicing.invoice_lines il
+            JOIN master.items i ON i.id = il.item_id
+            WHERE il.invoice_id = $1 AND i.item_type = 'STOCK'
+        )
+        "#,
+    )
+    .bind(invoice_id)
+    .fetch_one(&mut *rls_tx.tx)
+    .await?;
+
+    Ok(has_stock)
+}
+
+/// Single-Transaction Atomic Invoice Posting Executor (Iron Rule #3 — Zero Split-Brain!).
+/// Locks `invoicing.invoices`, optionally posts balanced GL entries, and flips `status = 'POSTED'`
+/// in ONE atomic PostgreSQL transaction.
+pub async fn post_invoice_in_tx(
+    rls_tx: &mut RlsTransaction<'_>,
+    invoice_id: Uuid,
+    idempotency_key: &str,
+    post_accounting_gl: bool,
+    inventory_module_enabled: bool,
+) -> Result<DocumentGlPostingSummary, GlEngineError> {
+    if let Some(cached) = rls_tx
+        .get_idempotent_response::<DocumentGlPostingSummary>(idempotency_key)
+        .await?
+    {
+        return Ok(cached);
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct LockedInvoiceRow {
+        id: Uuid,
+        branch_id: Uuid,
+        invoice_no: String,
+        invoice_direction: String,
+        invoice_kind: String,
+        status: String,
+        source_doctype: Option<String>,
+        partner_id: Uuid,
+        partner_group: String,
+        invoice_date: NaiveDate,
+        currency: String,
+        exchange_rate: Decimal,
+        subtotal: Decimal,
+        discount_total: Decimal,
+        tax_total: Decimal,
+        grand_total: Decimal,
+    }
+
+    let row: LockedInvoiceRow = sqlx::query_as(
+        r#"
+        SELECT
+            i.id, i.branch_id, i.invoice_no, i.invoice_direction, i.invoice_kind,
+            i.status, i.source_doctype, i.partner_id, p.partner_group,
+            i.invoice_date, i.currency, i.exchange_rate,
+            i.subtotal, i.discount_total, i.tax_total, i.grand_total
+        FROM invoicing.invoices i
+        JOIN master.partners p ON p.id = i.partner_id
+        WHERE i.company_id = $1 AND i.id = $2
+        FOR UPDATE OF i
+        "#,
+    )
+    .bind(rls_tx.ctx.company_id)
+    .bind(invoice_id)
+    .fetch_optional(&mut *rls_tx.tx)
+    .await?
+    .ok_or(GlEngineError::DocumentNotFound {
+        doctype: "invoicing.invoice".to_string(),
+        id: invoice_id,
+    })?;
+
+    if row.status != "DRAFT" {
+        return Err(GlEngineError::InvalidDocumentStatus {
+            doctype: "invoicing.invoice".to_string(),
+            doc_no: row.invoice_no,
+            status: row.status,
+        });
+    }
+
+    let mut gl_ids = Vec::new();
+    let mut did_post_gl = false;
+
+    if post_accounting_gl {
+        let use_grir = row.invoice_direction == "AP_PURCHASE"
+            && inventory_module_enabled
+            && (row.source_doctype.as_deref() == Some("procurement.po")
+                || invoice_has_stock_lines(rls_tx, row.id).await?);
+
+        let inv_meta = InvoiceAccountingRow {
+            branch_id: row.branch_id,
+            invoice_direction: row.invoice_direction.clone(),
+            invoice_kind: row.invoice_kind.clone(),
+            partner_id: row.partner_id,
+            partner_group: row.partner_group.clone(),
+            currency: row.currency.clone(),
+            exchange_rate: row.exchange_rate,
+            subtotal: row.subtotal,
+            discount_total: row.discount_total,
+            tax_total: row.tax_total,
+            grand_total: row.grand_total,
+        };
+
+        let gl_lines = build_invoice_gl_lines(&inv_meta, use_grir);
+        let gl_cmd = PostVoucherCommand {
+            voucher_doctype: "invoicing.invoice".to_string(),
+            voucher_id: row.id,
+            voucher_no: row.invoice_no.clone(),
+            posting_date: row.invoice_date,
+            idempotency_key: format!("{idempotency_key}:gl"),
+            lines: gl_lines,
+        };
+        let gl_out = post_accounting_voucher_in_tx(rls_tx, &gl_cmd).await?;
+        gl_ids = gl_out.gl_entry_ids;
+        did_post_gl = true;
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE invoicing.invoices
+        SET status = 'POSTED',
+            posted_at = NOW(),
+            gl_posted = $3
+        WHERE company_id = $1 AND id = $2
+        "#,
+    )
+    .bind(rls_tx.ctx.company_id)
+    .bind(row.id)
+    .bind(did_post_gl)
+    .execute(&mut *rls_tx.tx)
+    .await?;
+
+    let summary = DocumentGlPostingSummary {
+        document_id: row.id,
+        document_no: row.invoice_no,
+        new_status: "POSTED".to_string(),
+        gl_posted: did_post_gl,
+        gl_entry_ids: gl_ids,
+    };
+
+    rls_tx
+        .record_idempotent_response(idempotency_key, "invoicing.post_invoice", &summary)
+        .await?;
+
+    rls_tx
+        .emit_outbox_event(
+            "invoicing.invoice.posted",
+            "invoicing.invoice",
+            row.id,
+            &format!("inv.posted:{}", row.id),
+            &summary,
+        )
+        .await?;
+
+    Ok(summary)
+}
+
+/// Single-Transaction Atomic Payment Posting & Allocation Executor (Iron Rule #3 — Zero Split-Brain!).
+/// Locks payment + allocated invoices in deterministic order, updates invoice outstanding amounts,
+/// posts multi-currency Cash/Bank vs AR/AP GL if enabled, and flips `status = 'POSTED'` atomically.
+pub async fn post_payment_in_tx(
+    rls_tx: &mut RlsTransaction<'_>,
+    payment_id: Uuid,
+    idempotency_key: &str,
+    post_accounting_gl: bool,
+) -> Result<DocumentGlPostingSummary, GlEngineError> {
+    if let Some(cached) = rls_tx
+        .get_idempotent_response::<DocumentGlPostingSummary>(idempotency_key)
+        .await?
+    {
+        return Ok(cached);
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct LockedPaymentRow {
+        id: Uuid,
+        branch_id: Uuid,
+        payment_no: String,
+        payment_type: String,
+        partner_id: Option<Uuid>,
+        partner_group: Option<String>,
+        payment_method: String,
+        payment_date: NaiveDate,
+        currency: String,
+        exchange_rate: Decimal,
+        amount: Decimal,
+        status: String,
+    }
+
+    let pay: LockedPaymentRow = sqlx::query_as(
+        r#"
+        SELECT
+            pe.id, pe.branch_id, pe.payment_no, pe.payment_type, pe.partner_id,
+            p.partner_group, pe.payment_method, pe.payment_date,
+            pe.currency, pe.exchange_rate, pe.amount, pe.status
+        FROM invoicing.payment_entries pe
+        LEFT JOIN master.partners p ON p.id = pe.partner_id
+        WHERE pe.company_id = $1 AND pe.id = $2
+        FOR UPDATE OF pe
+        "#,
+    )
+    .bind(rls_tx.ctx.company_id)
+    .bind(payment_id)
+    .fetch_optional(&mut *rls_tx.tx)
+    .await?
+    .ok_or(GlEngineError::DocumentNotFound {
+        doctype: "invoicing.payment".to_string(),
+        id: payment_id,
+    })?;
+
+    if pay.status != "DRAFT" {
+        return Err(GlEngineError::InvalidDocumentStatus {
+            doctype: "invoicing.payment".to_string(),
+            doc_no: pay.payment_no,
+            status: pay.status,
+        });
+    }
+
+    // Apply invoice allocations in deterministic `invoice_id ASC` order (deadlock-free!)
+    let allocs: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "SELECT invoice_id, allocated_amount FROM invoicing.payment_allocations WHERE payment_id = $1 ORDER BY invoice_id ASC",
+    )
+    .bind(pay.id)
+    .fetch_all(&mut *rls_tx.tx)
+    .await?;
+
+    let mut allocated_tx_total = Decimal::ZERO;
+    let mut allocated_booked_base_total = Decimal::ZERO;
+
+    for (inv_id, alloc_amt) in allocs {
+        let inv_row: Option<(String, String, Decimal, Decimal)> = sqlx::query_as(
+            "SELECT invoice_no, status, outstanding_amount, exchange_rate FROM invoicing.invoices WHERE company_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(rls_tx.ctx.company_id)
+        .bind(inv_id)
+        .fetch_optional(&mut *rls_tx.tx)
+        .await?;
+
+        let (inv_no, inv_status, outstanding, inv_exchange_rate) =
+            inv_row.ok_or(GlEngineError::DocumentNotFound {
+                doctype: "invoicing.invoice".to_string(),
+                id: inv_id,
+            })?;
+
+        if inv_status != "POSTED" && inv_status != "PARTIALLY_PAID" {
+            return Err(GlEngineError::InvalidDocumentStatus {
+                doctype: "invoicing.invoice".to_string(),
+                doc_no: inv_no,
+                status: inv_status,
+            });
+        }
+
+        if alloc_amt > outstanding {
+            return Err(GlEngineError::AllocationExceedsOutstanding {
+                invoice_id: inv_id,
+                allocated: alloc_amt,
+                outstanding,
+            });
+        }
+
+        let new_out = (outstanding - alloc_amt)
+            .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+        let new_status = if new_out == Decimal::ZERO {
+            "PAID"
+        } else {
+            "PARTIALLY_PAID"
+        };
+
+        sqlx::query(
+            "UPDATE invoicing.invoices SET outstanding_amount = $3, status = $4 WHERE company_id = $1 AND id = $2",
+        )
+        .bind(rls_tx.ctx.company_id)
+        .bind(inv_id)
+        .bind(new_out)
+        .bind(new_status)
+        .execute(&mut *rls_tx.tx)
+        .await?;
+
+        allocated_tx_total += alloc_amt;
+        allocated_booked_base_total += (alloc_amt * inv_exchange_rate)
+            .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+    }
+
+    let mut gl_ids = Vec::new();
+    let mut did_post_gl = false;
+
+    if post_accounting_gl {
+        let base_currency: String = sqlx::query_scalar(
+            "SELECT base_currency FROM kernel.companies WHERE id = $1",
+        )
+        .bind(rls_tx.ctx.company_id)
+        .fetch_one(&mut *rls_tx.tx)
+        .await?;
+
+        let unallocated_tx = (pay.amount - allocated_tx_total).max(Decimal::ZERO);
+        let cash_base = (pay.amount * pay.exchange_rate)
+            .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+        let control_base = (allocated_booked_base_total
+            + (unallocated_tx * pay.exchange_rate)
+                .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero))
+        .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+        let fx_diff = (cash_base - control_base)
+            .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+
+        let pg = pay
+            .partner_group
+            .clone()
+            .unwrap_or_else(|| "GENERAL".to_string());
+
+        let mut lines = if pay.payment_type == "RECEIVE_AR" {
+            let mut v = vec![make_det_line(
+                "CASH_DEFAULT",
+                pay.branch_id,
+                None,
+                Some(pay.payment_method.clone()),
+                None,
+                None,
+                &pay.currency,
+                pay.exchange_rate,
+                pay.amount,
+                Decimal::ZERO,
+            )];
+            if fx_diff == Decimal::ZERO {
+                v.push(make_det_line(
+                    "AR_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("CUSTOMER"),
+                    pay.partner_id,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    Decimal::ZERO,
+                    pay.amount,
+                ));
+            } else {
+                v.push(make_det_line(
+                    "AR_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("CUSTOMER"),
+                    pay.partner_id,
+                    &base_currency,
+                    Decimal::ONE,
+                    Decimal::ZERO,
+                    control_base,
+                ));
+                if fx_diff > Decimal::ZERO {
+                    // Received MORE base cash than historical AR -> Realized FX Gain (Credit)
+                    v.push(make_det_line(
+                        "FX_GAIN_LOSS",
+                        pay.branch_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &base_currency,
+                        Decimal::ONE,
+                        Decimal::ZERO,
+                        fx_diff,
+                    ));
+                } else {
+                    // Received LESS base cash than historical AR -> Realized FX Loss (Debit)
+                    v.push(make_det_line(
+                        "FX_GAIN_LOSS",
+                        pay.branch_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &base_currency,
+                        Decimal::ONE,
+                        fx_diff.abs(),
+                        Decimal::ZERO,
+                    ));
+                }
+            }
+            v
+        } else {
+            let mut v = Vec::new();
+            if fx_diff == Decimal::ZERO {
+                v.push(make_det_line(
+                    "AP_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("VENDOR"),
+                    pay.partner_id,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    pay.amount,
+                    Decimal::ZERO,
+                ));
+            } else {
+                v.push(make_det_line(
+                    "AP_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("VENDOR"),
+                    pay.partner_id,
+                    &base_currency,
+                    Decimal::ONE,
+                    control_base,
+                    Decimal::ZERO,
+                ));
+                if fx_diff > Decimal::ZERO {
+                    // Paid MORE base cash than historical AP -> Realized FX Loss (Debit)
+                    v.push(make_det_line(
+                        "FX_GAIN_LOSS",
+                        pay.branch_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &base_currency,
+                        Decimal::ONE,
+                        fx_diff,
+                        Decimal::ZERO,
+                    ));
+                } else {
+                    // Paid LESS base cash than historical AP -> Realized FX Gain (Credit)
+                    v.push(make_det_line(
+                        "FX_GAIN_LOSS",
+                        pay.branch_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &base_currency,
+                        Decimal::ONE,
+                        Decimal::ZERO,
+                        fx_diff.abs(),
+                    ));
+                }
+            }
+            v.push(make_det_line(
+                "CASH_DEFAULT",
+                pay.branch_id,
+                None,
+                Some(pay.payment_method.clone()),
+                None,
+                None,
+                &pay.currency,
+                pay.exchange_rate,
+                Decimal::ZERO,
+                pay.amount,
+            ));
+            v
+        };
+
+        // Guard against any edge-case zero lines
+        lines.retain(|l| l.debit_tx > Decimal::ZERO || l.credit_tx > Decimal::ZERO);
+
+        let gl_cmd = PostVoucherCommand {
+            voucher_doctype: "invoicing.payment".to_string(),
+            voucher_id: pay.id,
+            voucher_no: pay.payment_no.clone(),
+            posting_date: pay.payment_date,
+            idempotency_key: format!("{idempotency_key}:gl"),
+            lines,
+        };
+        let gl_out = post_accounting_voucher_in_tx(rls_tx, &gl_cmd).await?;
+        gl_ids = gl_out.gl_entry_ids;
+        did_post_gl = true;
+    }
+
+    sqlx::query(
+        "UPDATE invoicing.payment_entries SET status = 'POSTED', gl_posted = $3 WHERE company_id = $1 AND id = $2",
+    )
+    .bind(rls_tx.ctx.company_id)
+    .bind(pay.id)
+    .bind(did_post_gl)
+    .execute(&mut *rls_tx.tx)
+    .await?;
+
+    let summary = DocumentGlPostingSummary {
+        document_id: pay.id,
+        document_no: pay.payment_no,
+        new_status: "POSTED".to_string(),
+        gl_posted: did_post_gl,
+        gl_entry_ids: gl_ids,
+    };
+
+    rls_tx
+        .record_idempotent_response(idempotency_key, "invoicing.post_payment", &summary)
+        .await?;
+
+    rls_tx
+        .emit_outbox_event(
+            "invoicing.payment.posted",
+            "invoicing.payment",
+            pay.id,
+            &format!("pay.posted:{}", pay.id),
+            &summary,
+        )
+        .await?;
+
+    Ok(summary)
 }
 
 /// Atomically reverses all original GL entries for a cancelled voucher using a single `INSERT ... SELECT`.
@@ -555,12 +1355,15 @@ pub async fn reverse_accounting_voucher_in_tx(
     Ok(output)
 }
 
-/// Historical Upgrade Wizard: Backfills unposted `invoicing.invoices` (Lite Billing) into General Ledger
-/// when an SME customer upgrades by purchasing the `accounting` module.
+/// Historical Upgrade Wizard: Backfills unposted `invoicing.invoices` AND `invoicing.payment_entries`
+/// into General Ledger when an SME customer upgrades by purchasing the `accounting` module.
+/// Supports true non-locking `dry_run` preview mode.
 pub async fn backfill_invoicing_history_in_tx(
     rls_tx: &mut RlsTransaction<'_>,
     from_date: NaiveDate,
     to_date: NaiveDate,
+    inventory_module_enabled: bool,
+    dry_run: bool,
 ) -> Result<(u32, u32), GlEngineError> {
     #[derive(sqlx::FromRow)]
     struct UnpostedInv {
@@ -568,6 +1371,8 @@ pub async fn backfill_invoicing_history_in_tx(
         branch_id: Uuid,
         invoice_no: String,
         invoice_direction: String,
+        invoice_kind: String,
+        source_doctype: Option<String>,
         partner_id: Uuid,
         partner_group: String,
         invoice_date: NaiveDate,
@@ -582,8 +1387,8 @@ pub async fn backfill_invoicing_history_in_tx(
     let invoices: Vec<UnpostedInv> = sqlx::query_as(
         r#"
         SELECT
-            i.id, i.branch_id, i.invoice_no, i.invoice_direction,
-            i.partner_id, p.partner_group, i.invoice_date,
+            i.id, i.branch_id, i.invoice_no, i.invoice_direction, i.invoice_kind,
+            i.source_doctype, i.partner_id, p.partner_group, i.invoice_date,
             i.currency, i.exchange_rate, i.subtotal, i.discount_total, i.tax_total, i.grand_total
         FROM invoicing.invoices i
         JOIN master.partners p ON p.id = i.partner_id
@@ -591,7 +1396,43 @@ pub async fn backfill_invoicing_history_in_tx(
           AND i.gl_posted = FALSE
           AND i.status IN ('POSTED', 'PARTIALLY_PAID', 'PAID')
           AND i.invoice_date BETWEEN $2 AND $3
-        ORDER BY i.invoice_date ASC
+        ORDER BY i.invoice_date ASC, i.id ASC
+        "#,
+    )
+    .bind(rls_tx.ctx.company_id)
+    .bind(from_date)
+    .bind(to_date)
+    .fetch_all(&mut *rls_tx.tx)
+    .await?;
+
+    #[derive(sqlx::FromRow)]
+    struct UnpostedPay {
+        id: Uuid,
+        branch_id: Uuid,
+        payment_no: String,
+        payment_type: String,
+        partner_id: Option<Uuid>,
+        partner_group: Option<String>,
+        payment_method: String,
+        payment_date: NaiveDate,
+        currency: String,
+        exchange_rate: Decimal,
+        amount: Decimal,
+    }
+
+    let payments: Vec<UnpostedPay> = sqlx::query_as(
+        r#"
+        SELECT
+            pe.id, pe.branch_id, pe.payment_no, pe.payment_type, pe.partner_id,
+            p.partner_group, pe.payment_method, pe.payment_date,
+            pe.currency, pe.exchange_rate, pe.amount
+        FROM invoicing.payment_entries pe
+        LEFT JOIN master.partners p ON p.id = pe.partner_id
+        WHERE pe.company_id = $1
+          AND pe.gl_posted = FALSE
+          AND pe.status = 'POSTED'
+          AND pe.payment_date BETWEEN $2 AND $3
+        ORDER BY pe.payment_date ASC, pe.id ASC
         "#,
     )
     .bind(rls_tx.ctx.company_id)
@@ -604,114 +1445,31 @@ pub async fn backfill_invoicing_history_in_tx(
     let mut gl_created = 0u32;
 
     for inv in invoices {
-        let net_revenue_or_purchase = inv.subtotal - inv.discount_total;
-        let mut lines = Vec::new();
+        let use_grir = inv.invoice_direction == "AP_PURCHASE"
+            && inventory_module_enabled
+            && (inv.source_doctype.as_deref() == Some("procurement.po")
+                || invoice_has_stock_lines(rls_tx, inv.id).await?);
 
-        if inv.invoice_direction == "AR_SALES" {
-            // Debit AR Control
-            lines.push(DeterminationQuery {
-                event_key: "AR_CONTROL".to_string(),
-                explicit_account_id: None,
-                branch_id: Some(inv.branch_id),
-                warehouse_id: None,
-                item_category_id: None,
-                partner_group: Some(inv.partner_group.clone()),
-                payment_method: None,
-                cost_center_id: None,
-                party_type: Some("CUSTOMER".to_string()),
-                party_id: Some(inv.partner_id),
-                currency: inv.currency.clone(),
-                exchange_rate: inv.exchange_rate,
-                debit_tx: inv.grand_total,
-                credit_tx: Decimal::ZERO,
-            });
-            // Credit Sales Revenue
-            lines.push(DeterminationQuery {
-                event_key: "SALES_REVENUE".to_string(),
-                explicit_account_id: None,
-                branch_id: Some(inv.branch_id),
-                warehouse_id: None,
-                item_category_id: None,
-                partner_group: Some(inv.partner_group.clone()),
-                payment_method: None,
-                cost_center_id: None,
-                party_type: None,
-                party_id: None,
-                currency: inv.currency.clone(),
-                exchange_rate: inv.exchange_rate,
-                debit_tx: Decimal::ZERO,
-                credit_tx: net_revenue_or_purchase,
-            });
-            if inv.tax_total > Decimal::ZERO {
-                lines.push(DeterminationQuery {
-                    event_key: "OUTPUT_TAX".to_string(),
-                    explicit_account_id: None,
-                    branch_id: Some(inv.branch_id),
-                    warehouse_id: None,
-                    item_category_id: None,
-                    partner_group: None,
-                    payment_method: None,
-                    cost_center_id: None,
-                    party_type: None,
-                    party_id: None,
-                    currency: inv.currency.clone(),
-                    exchange_rate: inv.exchange_rate,
-                    debit_tx: Decimal::ZERO,
-                    credit_tx: inv.tax_total,
-                });
-            }
-        } else {
-            // AP Purchase Bill: Debit GR/IR Clearing + Input VAT, Credit AP Control
-            lines.push(DeterminationQuery {
-                event_key: "GRIR_CLEARING".to_string(),
-                explicit_account_id: None,
-                branch_id: Some(inv.branch_id),
-                warehouse_id: None,
-                item_category_id: None,
-                partner_group: Some(inv.partner_group.clone()),
-                payment_method: None,
-                cost_center_id: None,
-                party_type: None,
-                party_id: None,
-                currency: inv.currency.clone(),
-                exchange_rate: inv.exchange_rate,
-                debit_tx: net_revenue_or_purchase,
-                credit_tx: Decimal::ZERO,
-            });
-            if inv.tax_total > Decimal::ZERO {
-                lines.push(DeterminationQuery {
-                    event_key: "INPUT_TAX".to_string(),
-                    explicit_account_id: None,
-                    branch_id: Some(inv.branch_id),
-                    warehouse_id: None,
-                    item_category_id: None,
-                    partner_group: None,
-                    payment_method: None,
-                    cost_center_id: None,
-                    party_type: None,
-                    party_id: None,
-                    currency: inv.currency.clone(),
-                    exchange_rate: inv.exchange_rate,
-                    debit_tx: inv.tax_total,
-                    credit_tx: Decimal::ZERO,
-                });
-            }
-            lines.push(DeterminationQuery {
-                event_key: "AP_CONTROL".to_string(),
-                explicit_account_id: None,
-                branch_id: Some(inv.branch_id),
-                warehouse_id: None,
-                item_category_id: None,
-                partner_group: Some(inv.partner_group),
-                payment_method: None,
-                cost_center_id: None,
-                party_type: Some("VENDOR".to_string()),
-                party_id: Some(inv.partner_id),
-                currency: inv.currency,
-                exchange_rate: inv.exchange_rate,
-                debit_tx: Decimal::ZERO,
-                credit_tx: inv.grand_total,
-            });
+        let inv_meta = InvoiceAccountingRow {
+            branch_id: inv.branch_id,
+            invoice_direction: inv.invoice_direction,
+            invoice_kind: inv.invoice_kind,
+            partner_id: inv.partner_id,
+            partner_group: inv.partner_group,
+            currency: inv.currency,
+            exchange_rate: inv.exchange_rate,
+            subtotal: inv.subtotal,
+            discount_total: inv.discount_total,
+            tax_total: inv.tax_total,
+            grand_total: inv.grand_total,
+        };
+        let lines = build_invoice_gl_lines(&inv_meta, use_grir);
+
+        if dry_run {
+            assert_open_period_in_tx(rls_tx, inv.invoice_date).await?;
+            vouchers_processed += 1;
+            gl_created += lines.len() as u32;
+            continue;
         }
 
         let cmd = PostVoucherCommand {
@@ -720,6 +1478,86 @@ pub async fn backfill_invoicing_history_in_tx(
             voucher_no: inv.invoice_no,
             posting_date: inv.invoice_date,
             idempotency_key: format!("backfill:invoicing.invoice:{}", inv.id),
+            lines,
+        };
+        let res = post_accounting_voucher_in_tx(rls_tx, &cmd).await?;
+        vouchers_processed += 1;
+        gl_created += res.gl_entry_ids.len() as u32;
+    }
+
+    for pay in payments {
+        let pg = pay
+            .partner_group
+            .unwrap_or_else(|| "GENERAL".to_string());
+        let lines = if pay.payment_type == "RECEIVE_AR" {
+            vec![
+                make_det_line(
+                    "CASH_DEFAULT",
+                    pay.branch_id,
+                    None,
+                    Some(pay.payment_method),
+                    None,
+                    None,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    pay.amount,
+                    Decimal::ZERO,
+                ),
+                make_det_line(
+                    "AR_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("CUSTOMER"),
+                    pay.partner_id,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    Decimal::ZERO,
+                    pay.amount,
+                ),
+            ]
+        } else {
+            vec![
+                make_det_line(
+                    "AP_CONTROL",
+                    pay.branch_id,
+                    Some(pg),
+                    None,
+                    Some("VENDOR"),
+                    pay.partner_id,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    pay.amount,
+                    Decimal::ZERO,
+                ),
+                make_det_line(
+                    "CASH_DEFAULT",
+                    pay.branch_id,
+                    None,
+                    Some(pay.payment_method),
+                    None,
+                    None,
+                    &pay.currency,
+                    pay.exchange_rate,
+                    Decimal::ZERO,
+                    pay.amount,
+                ),
+            ]
+        };
+
+        if dry_run {
+            assert_open_period_in_tx(rls_tx, pay.payment_date).await?;
+            vouchers_processed += 1;
+            gl_created += lines.len() as u32;
+            continue;
+        }
+
+        let cmd = PostVoucherCommand {
+            voucher_doctype: "invoicing.payment".to_string(),
+            voucher_id: pay.id,
+            voucher_no: pay.payment_no,
+            posting_date: pay.payment_date,
+            idempotency_key: format!("backfill:invoicing.payment:{}", pay.id),
             lines,
         };
         let res = post_accounting_voucher_in_tx(rls_tx, &cmd).await?;

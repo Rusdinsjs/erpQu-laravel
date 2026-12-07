@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace ErpQu\Platform\Kernel;
 
 use Illuminate\Support\Facades\Http;
-use RuntimeException;
 
 /**
  * Single-Transaction ACID Bridge Client from Laravel 12 to `engine-daemon` (Rust).
@@ -18,6 +17,7 @@ final class RustEngineClient
     public function __construct(
         private readonly string $baseUrl,
         private readonly string $sharedSecret,
+        private readonly int $timeoutSeconds = 15,
     ) {
     }
 
@@ -77,6 +77,26 @@ final class RustEngineClient
     }
 
     /**
+     * Partially or fully fulfills active ATP reservations upon Delivery Order posting.
+     *
+     * @param list<array{warehouse_id: string, item_id: string, batch_no: string, base_qty_requested: string}> $deliveredLines
+     * @return array<string, mixed>
+     */
+    public function fulfillAtpReservation(
+        TenantContext $ctx,
+        string $sourceDoctype,
+        string $sourceId,
+        array $deliveredLines,
+    ): array {
+        return $this->send('/rpc/v1/stock/fulfill-atp', [
+            'context' => $ctx->toRustRpcContext($this->sharedSecret),
+            'source_doctype' => $sourceDoctype,
+            'source_id' => $sourceId,
+            'delivered_lines' => $deliveredLines,
+        ]);
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function releaseAtpReservation(
@@ -99,6 +119,26 @@ final class RustEngineClient
         return $this->send('/rpc/v1/stock/repost-valuation', [
             'context' => $ctx->toRustRpcContext($this->sharedSecret),
             'max_queue_items' => $maxQueueItems,
+            'post_cogs_adjustment_gl' => $ctx->hasModuleOrBridge('bridge.inventory_accounting'),
+        ]);
+    }
+
+    /**
+     * Atomically allocates Landed Cost Voucher (`BY_VALUE` or `BY_QTY`) as 100% append-only
+     * SLE adjustments, posts Inventory/Freight Clearing GL, and runs backdated COGS repost in 1 tx.
+     *
+     * @return array<string, mixed>
+     */
+    public function postLandedCost(
+        TenantContext $ctx,
+        string $voucherId,
+        string $idempotencyKey,
+    ): array {
+        return $this->send('/rpc/v1/stock/post-landed-cost', [
+            'context' => $ctx->toRustRpcContext($this->sharedSecret),
+            'voucher_id' => $voucherId,
+            'idempotency_key' => $idempotencyKey,
+            'post_accounting_gl' => $ctx->hasModuleOrBridge('bridge.inventory_accounting'),
         ]);
     }
 
@@ -111,6 +151,45 @@ final class RustEngineClient
         return $this->send('/rpc/v1/gl/post', [
             'context' => $ctx->toRustRpcContext($this->sharedSecret),
             'command' => $voucherCommand,
+        ]);
+    }
+
+    /**
+     * Single-Transaction Atomic Invoice Posting Executor (Iron Rule #3 — Zero Split-Brain).
+     * Flips `DRAFT -> POSTED` and posts balanced GL entries atomically when `bridge.invoicing_accounting` is active.
+     *
+     * @return array<string, mixed>
+     */
+    public function postInvoice(
+        TenantContext $ctx,
+        string $invoiceId,
+        string $idempotencyKey,
+    ): array {
+        return $this->send('/rpc/v1/gl/post-invoice', [
+            'context' => $ctx->toRustRpcContext($this->sharedSecret),
+            'invoice_id' => $invoiceId,
+            'idempotency_key' => $idempotencyKey,
+            'post_accounting_gl' => $ctx->hasModuleOrBridge('bridge.invoicing_accounting'),
+            'inventory_module_enabled' => $ctx->hasModuleOrBridge('inventory'),
+        ]);
+    }
+
+    /**
+     * Single-Transaction Atomic Payment Posting Executor (Iron Rule #3 — Zero Split-Brain).
+     * Locks invoices in deterministic order, applies allocations, posts GL, and flips `DRAFT -> POSTED` in 1 tx.
+     *
+     * @return array<string, mixed>
+     */
+    public function postPayment(
+        TenantContext $ctx,
+        string $paymentId,
+        string $idempotencyKey,
+    ): array {
+        return $this->send('/rpc/v1/gl/post-payment', [
+            'context' => $ctx->toRustRpcContext($this->sharedSecret),
+            'payment_id' => $paymentId,
+            'idempotency_key' => $idempotencyKey,
+            'post_accounting_gl' => $ctx->hasModuleOrBridge('bridge.invoicing_accounting'),
         ]);
     }
 
@@ -128,6 +207,7 @@ final class RustEngineClient
             'from_date' => $fromDate,
             'to_date' => $toDate,
             'dry_run' => $dryRun,
+            'inventory_module_enabled' => $ctx->hasModuleOrBridge('inventory'),
         ]);
     }
 
@@ -156,18 +236,38 @@ final class RustEngineClient
     }
 
     /**
+     * Flushes pending tenant-scoped `kernel.outbox_events` to NATS JetStream via Rust Outbox Relay.
+     *
+     * @return array<string, mixed>
+     */
+    public function relayOutbox(TenantContext $ctx, int $batchSize = 50): array
+    {
+        return $this->send('/rpc/v1/outbox/relay', [
+            'context' => $ctx->toRustRpcContext($this->sharedSecret),
+            'batch_size' => $batchSize,
+        ]);
+    }
+
+    /**
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
     private function send(string $endpoint, array $payload): array
     {
         $url = rtrim($this->baseUrl, '/') . $endpoint;
-        $response = Http::timeout(10)->acceptJson()->post($url, $payload);
+        $reqId = isset($payload['context']['request_id']) ? (string) $payload['context']['request_id'] : '';
+        $client = Http::timeout($this->timeoutSeconds)->acceptJson();
+        if ($reqId !== '') {
+            $client = $client->withHeaders(['X-Request-Id' => $reqId]);
+        }
+        $response = $client->post($url, $payload);
 
         if ($response->failed()) {
             $body = $response->json();
-            $msg = is_array($body) ? ($body['message'] ?? $response->body()) : $response->body();
-            throw new RuntimeException("Rust Core Engine rejected [{$endpoint}]: {$msg}");
+            $errCode = is_array($body) && isset($body['error']) ? (string) $body['error'] : 'rust_engine_rejected';
+            $msg = is_array($body) ? (string) ($body['message'] ?? $response->body()) : $response->body();
+
+            throw new RustEngineRejectionException($endpoint, $errCode, $msg, $response->status());
         }
 
         /** @var array<string, mixed> $decoded */

@@ -7,7 +7,6 @@
 
 # Rust
 /engines-rs/target/
-Cargo.lock
 
 # Laravel / PHP
 /backend-laravel/vendor/
@@ -22,6 +21,7 @@ dist/
 build/
 .expo/
 .vite/
+*.tsbuildinfo
 
 # Runtime & OS
 .DS_Store

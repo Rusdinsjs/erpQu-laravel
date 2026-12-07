@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 erpqu-decimal = { workspace = true }
 erpqu-db-rls = { workspace = true }
+erpqu-gl-engine = { workspace = true }
+erpqu-stock-engine = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 sqlx = { workspace = true }

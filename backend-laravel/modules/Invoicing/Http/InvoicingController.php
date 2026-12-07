@@ -6,51 +6,84 @@ namespace ErpQu\Modules\Invoicing\Http;
 
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use ErpQu\Platform\Kernel\AuditLogger;
 use ErpQu\Platform\Kernel\BridgeHookBus;
+use ErpQu\Platform\Kernel\BusinessRuleViolationException;
+use ErpQu\Platform\Kernel\DocumentStateConflictException;
+use ErpQu\Platform\Kernel\Pagination;
+use ErpQu\Platform\Kernel\RustEngineClient;
 use ErpQu\Platform\Kernel\TenantContext;
+use ErpQu\Platform\Kernel\TenantDb;
 use ErpQu\Platform\Studio\CustomFieldValidator;
 use ErpQu\Platform\Workflow\WorkflowEngineService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use RuntimeException;
 
 /**
  * Standalone Lite Invoicing & AR/AP Sub-Ledger Module (Ring 1).
  *
  * Works 100% independently for SMEs without requiring Chart of Accounts setup!
- * When `accounting` is ALSO licensed, `bridge.invoicing_accounting` hooks into
- * `invoicing.invoice.posted` & `invoicing.payment.posted` to post General Ledger entries via Rust!
+ * Posting delegates to Rust (`RustEngineClient::postInvoice` & `postPayment`) so
+ * status transitions, invoice allocations, and General Ledger entries (when
+ * `bridge.invoicing_accounting` is active) execute in ONE atomic PostgreSQL transaction.
  */
 final class InvoicingController
 {
     public function listInvoices(Request $request, TenantContext $ctx): JsonResponse
     {
         $dir = $request->query('direction'); // 'AR_SALES' | 'AP_PURCHASE' | null
-        $params = [$ctx->companyId];
-        $filter = '';
-        if (in_array($dir, ['AR_SALES', 'AP_PURCHASE'], true)) {
-            $filter = ' AND inv.invoice_direction = ?';
-            $params[] = $dir;
-        }
+        $status = trim((string) $request->query('status', ''));
+        $pg = Pagination::fromRequest($request, 50, 200);
 
-        $rows = DB::select(
-            <<<SQL
-            SELECT
-                inv.id, inv.invoice_no, inv.invoice_direction, inv.invoice_kind,
-                inv.partner_id, p.name AS partner_name, inv.invoice_date, inv.due_date,
-                inv.status, inv.grand_total, inv.outstanding_amount, inv.gl_posted, inv.three_way_match_ok
-            FROM invoicing.invoices inv
-            JOIN master.partners p ON p.id = inv.partner_id
-            WHERE inv.company_id = ?::uuid {$filter}
-            ORDER BY inv.created_at DESC
-            LIMIT 100
-            SQL,
-            $params
-        );
+        [$rows, $total] = TenantDb::transaction($ctx, static function () use ($dir, $status, $pg, $ctx): array {
+            $where = 'WHERE inv.company_id = ?::uuid';
+            $params = [$ctx->companyId];
+            if (in_array($dir, ['AR_SALES', 'AP_PURCHASE'], true)) {
+                $where .= ' AND inv.invoice_direction = ?';
+                $params[] = $dir;
+            }
+            if ($status !== '') {
+                $where .= ' AND inv.status = ?';
+                $params[] = $status;
+            }
+            if ($pg['search'] !== '') {
+                $where .= ' AND (inv.invoice_no ILIKE ? OR p.name ILIKE ?)';
+                $like = '%' . $pg['search'] . '%';
+                $params[] = $like;
+                $params[] = $like;
+            }
 
-        return response()->json(['data' => $rows]);
+            $countRow = DB::selectOne(
+                "SELECT COUNT(*) AS cnt FROM invoicing.invoices inv JOIN master.partners p ON p.id = inv.partner_id {$where}",
+                $params
+            );
+            $total = (int) ($countRow->cnt ?? 0);
+
+            $rows = DB::select(
+                <<<SQL
+                SELECT
+                    inv.id, inv.invoice_no, inv.invoice_direction, inv.invoice_kind,
+                    inv.partner_id, p.name AS partner_name, inv.invoice_date, inv.due_date,
+                    inv.currency, inv.exchange_rate, inv.status, inv.grand_total,
+                    inv.outstanding_amount, inv.gl_posted, inv.three_way_match_ok
+                FROM invoicing.invoices inv
+                JOIN master.partners p ON p.id = inv.partner_id
+                {$where}
+                ORDER BY inv.created_at DESC
+                LIMIT ? OFFSET ?
+                SQL,
+                array_merge($params, [$pg['per_page'], $pg['offset']])
+            );
+
+            return [$rows, $total];
+        });
+
+        return response()->json([
+            'data' => $rows,
+            'meta' => Pagination::meta($pg['page'], $pg['per_page'], $total),
+        ]);
     }
 
     public function createInvoice(
@@ -66,6 +99,8 @@ final class InvoicingController
             'invoice_date' => ['required', 'date_format:Y-m-d'],
             'due_date' => ['required', 'date_format:Y-m-d'],
             'branch_id' => ['nullable', 'uuid'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'exchange_rate' => ['nullable', 'numeric', 'gt:0'],
             'source_doctype' => ['nullable', 'string'],
             'source_id' => ['nullable', 'uuid'],
             'tax_invoice_no' => ['nullable', 'string', 'max:40'],
@@ -81,7 +116,7 @@ final class InvoicingController
             'lines.*.source_line_id' => ['nullable', 'uuid'],
         ]);
 
-        return DB::transaction(function () use ($data, $ctx, $workflow, $cfValidator): JsonResponse {
+        return TenantDb::transaction($ctx, static function () use ($data, $ctx, $workflow, $cfValidator): JsonResponse {
             $branchId = (string) ($data['branch_id'] ?? $ctx->branchId);
             $prefix = $data['invoice_direction'] === 'AR_SALES' ? 'INV/{YYYY}{MM}/' : 'BILL/{YYYY}{MM}/';
             $invNo = $workflow->nextDocumentNumber($ctx, 'invoicing.invoice', $prefix);
@@ -125,6 +160,8 @@ final class InvoicingController
             }
 
             $grandStr = (string) $grandAcc->toScale(4, RoundingMode::HALF_UP);
+            $currency = strtoupper((string) ($data['currency'] ?? 'IDR'));
+            $exchangeRate = (string) BigDecimal::of((string) ($data['exchange_rate'] ?? '1'))->toScale(6, RoundingMode::HALF_UP);
             $customJson = json_encode(
                 $cfValidator->validateAndNormalize('invoicing.invoice', $data['custom_data'] ?? []),
                 JSON_THROW_ON_ERROR
@@ -135,9 +172,10 @@ final class InvoicingController
                 INSERT INTO invoicing.invoices (
                     id, tenant_id, company_id, branch_id, invoice_no, invoice_direction, invoice_kind,
                     partner_id, invoice_date, due_date, status, source_doctype, source_id, tax_invoice_no,
-                    subtotal, discount_total, tax_total, grand_total, outstanding_amount, custom_data, created_by
+                    currency, exchange_rate, subtotal, discount_total, tax_total, grand_total, outstanding_amount,
+                    custom_data, created_by
                 )
-                VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, ?, ?, ?, ?::uuid, ?, ?, 'DRAFT', ?, NULLIF(?, '')::uuid, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::uuid)
+                VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, ?, ?, ?, ?::uuid, ?, ?, 'DRAFT', ?, NULLIF(?, '')::uuid, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::uuid)
                 SQL,
                 [
                     $invId,
@@ -153,6 +191,8 @@ final class InvoicingController
                     $data['source_doctype'] ?? null,
                     $data['source_id'] ?? '',
                     $data['tax_invoice_no'] ?? null,
+                    $currency,
+                    $exchangeRate,
                     (string) $subtotalAcc->toScale(4, RoundingMode::HALF_UP),
                     (string) $discAcc->toScale(4, RoundingMode::HALF_UP),
                     (string) $taxAcc->toScale(4, RoundingMode::HALF_UP),
@@ -189,11 +229,19 @@ final class InvoicingController
                 );
             }
 
+            AuditLogger::recordInTx($ctx, 'CREATED', 'invoicing.invoice', $invId, [
+                'invoice_no' => $invNo,
+                'direction' => $data['invoice_direction'],
+                'kind' => $data['invoice_kind'] ?? 'INVOICE',
+                'grand_total' => $grandStr,
+            ]);
+
             return response()->json([
                 'data' => [
                     'id' => $invId,
                     'invoice_no' => $invNo,
                     'status' => 'DRAFT',
+                    'currency' => $currency,
                     'grand_total' => $grandStr,
                 ],
             ], 201);
@@ -202,18 +250,23 @@ final class InvoicingController
 
     public function postInvoice(
         string $id,
+        Request $request,
         TenantContext $ctx,
+        RustEngineClient $rustEngine,
         BridgeHookBus $hookBus,
     ): JsonResponse {
-        $inv = DB::selectOne(
+        $inv = TenantDb::transaction($ctx, static fn (): ?object => DB::selectOne(
             'SELECT * FROM invoicing.invoices WHERE company_id = ?::uuid AND id = ?::uuid',
             [$ctx->companyId, $id]
-        );
+        ));
         if ($inv === null) {
             return response()->json(['error' => 'not_found'], 404);
         }
         if ((string) $inv->status !== 'DRAFT') {
-            throw new RuntimeException("Invoice {$inv->invoice_no} is already {$inv->status}.");
+            throw new DocumentStateConflictException(
+                "Invoice {$inv->invoice_no} is already {$inv->status}.",
+                'invalid_invoice_status'
+            );
         }
 
         // 1. Pre-post Bridge Gate (e.g. `bridge.procure_invoicing` runs Rust 2-Way / 3-Way Match!)
@@ -221,26 +274,29 @@ final class InvoicingController
             'invoice' => (array) $inv,
         ]);
 
-        // 2. Commit operational sub-ledger status BEFORE invoking Rust GL Engine (Zero Lock Contention!)
-        DB::transaction(static function () use ($id): void {
-            DB::update(
-                "UPDATE invoicing.invoices SET status = 'POSTED', posted_at = NOW() WHERE id = ?::uuid AND status = 'DRAFT'",
-                [$id]
-            );
-        });
+        // 2. Single-Transaction Atomic Rust Executor: flips DRAFT -> POSTED + writes GL in 1 tx!
+        $idemKey = (string) ($request->header('Idempotency-Key') ?: "invoice-post:{$id}");
+        $engineSummary = $rustEngine->postInvoice($ctx, $id, $idemKey);
 
-        // 3. Post-commit Bridge Hook (e.g. `bridge.invoicing_accounting` posts General Ledger via Rust!)
-        $bridgeOutcomes = $hookBus->dispatch('invoicing.invoice.posted', $ctx, [
-            'invoice' => (array) $inv,
+        AuditLogger::record($ctx, 'POSTED', 'invoicing.invoice', $id, [
+            'invoice_no' => $inv->invoice_no,
+            'gl_posted' => (bool) ($engineSummary['gl_posted'] ?? false),
         ]);
 
-        $refreshed = DB::selectOne(
-            'SELECT id, invoice_no, status, grand_total, outstanding_amount, gl_posted, three_way_match_ok FROM invoicing.invoices WHERE id = ?::uuid',
-            [$id]
-        );
+        // 3. Post-commit Bridge Hook (non-GL operational updates, e.g. PO `qty_billed` tracking)
+        $bridgeOutcomes = $hookBus->dispatch('invoicing.invoice.posted', $ctx, [
+            'invoice' => (array) $inv,
+            'engine_summary' => $engineSummary,
+        ]);
+
+        $refreshed = TenantDb::transaction($ctx, static fn (): ?object => DB::selectOne(
+            'SELECT id, invoice_no, status, grand_total, outstanding_amount, gl_posted, three_way_match_ok FROM invoicing.invoices WHERE company_id = ?::uuid AND id = ?::uuid',
+            [$ctx->companyId, $id]
+        ));
 
         return response()->json([
             'data' => $refreshed,
+            'engine_summary' => $engineSummary,
             'bridge_outcomes' => $bridgeOutcomes,
         ]);
     }
@@ -249,6 +305,7 @@ final class InvoicingController
         Request $request,
         TenantContext $ctx,
         WorkflowEngineService $workflow,
+        RustEngineClient $rustEngine,
         BridgeHookBus $hookBus,
     ): JsonResponse {
         $data = $request->validate([
@@ -256,6 +313,8 @@ final class InvoicingController
             'partner_id' => ['required', 'uuid'],
             'payment_method' => ['required', 'string', 'max:40'],
             'payment_date' => ['required', 'date_format:Y-m-d'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'exchange_rate' => ['nullable', 'numeric', 'gt:0'],
             'amount' => ['required', 'numeric', 'gt:0'],
             'reference_no' => ['nullable', 'string', 'max:80'],
             'allocations' => ['nullable', 'array'],
@@ -265,7 +324,8 @@ final class InvoicingController
 
         $paymentId = (string) Str::uuid7();
 
-        $paymentSnapshot = DB::transaction(function () use ($data, $ctx, $workflow, $paymentId): array {
+        // 1. Insert payment & allocations strictly as DRAFT (NO premature invoice balance mutation!)
+        $paymentSnapshot = TenantDb::transaction($ctx, static function () use ($data, $ctx, $workflow, $paymentId): array {
             $branchId = (string) $ctx->branchId;
             $payNo = $workflow->nextDocumentNumber($ctx, 'invoicing.payment', 'PAY/{YYYY}{MM}/');
             $totalAmt = BigDecimal::of((string) $data['amount']);
@@ -275,19 +335,24 @@ final class InvoicingController
                 $allocatedSum = $allocatedSum->plus(BigDecimal::of((string) $alloc['allocated_amount']));
             }
             if ($allocatedSum->isGreaterThan($totalAmt)) {
-                throw new RuntimeException('Total allocated amount cannot exceed payment amount.');
+                throw new BusinessRuleViolationException(
+                    'Total allocated amount cannot exceed payment amount.',
+                    'allocation_exceeds_payment'
+                );
             }
 
             $unallocated = $totalAmt->minus($allocatedSum)->toScale(4, RoundingMode::HALF_UP);
+            $currency = strtoupper((string) ($data['currency'] ?? 'IDR'));
+            $exchangeRate = (string) BigDecimal::of((string) ($data['exchange_rate'] ?? '1'))->toScale(6, RoundingMode::HALF_UP);
 
             DB::insert(
                 <<<'SQL'
                 INSERT INTO invoicing.payment_entries (
                     id, tenant_id, company_id, branch_id, payment_no, payment_type,
                     partner_id, payment_method, reference_no, payment_date,
-                    amount, unallocated_amount, status
+                    currency, exchange_rate, amount, unallocated_amount, status
                 )
-                VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, ?, ?, ?::uuid, ?, ?, ?, ?, ?, 'POSTED')
+                VALUES (?::uuid, ?::uuid, ?::uuid, ?::uuid, ?, ?, ?::uuid, ?, ?, ?, ?, ?, ?, ?, 'DRAFT')
                 SQL,
                 [
                     $paymentId,
@@ -300,37 +365,18 @@ final class InvoicingController
                     $data['payment_method'],
                     $data['reference_no'] ?? null,
                     $data['payment_date'],
+                    $currency,
+                    $exchangeRate,
                     (string) $totalAmt->toScale(4, RoundingMode::HALF_UP),
                     (string) $unallocated,
                 ]
             );
 
             foreach (($data['allocations'] ?? []) as $alloc) {
-                $inv = DB::selectOne(
-                    'SELECT id, outstanding_amount FROM invoicing.invoices WHERE company_id = ?::uuid AND id = ?::uuid FOR UPDATE',
-                    [$ctx->companyId, $alloc['invoice_id']]
-                );
-                if ($inv === null) {
-                    throw new RuntimeException("Allocated invoice {$alloc['invoice_id']} not found.");
-                }
-
                 $allocDec = BigDecimal::of((string) $alloc['allocated_amount']);
-                $outDec = BigDecimal::of((string) $inv->outstanding_amount);
-                if ($allocDec->isGreaterThan($outDec)) {
-                    throw new RuntimeException("Allocation ({$allocDec}) exceeds invoice outstanding amount ({$outDec}).");
-                }
-
-                $newOut = $outDec->minus($allocDec)->toScale(4, RoundingMode::HALF_UP);
-                $newStatus = $newOut->isZero() ? 'PAID' : 'PARTIALLY_PAID';
-
                 DB::insert(
                     'INSERT INTO invoicing.payment_allocations (tenant_id, payment_id, invoice_id, allocated_amount) VALUES (?::uuid, ?::uuid, ?::uuid, ?)',
                     [$ctx->tenantId, $paymentId, $alloc['invoice_id'], (string) $allocDec->toScale(4, RoundingMode::HALF_UP)]
-                );
-
-                DB::update(
-                    'UPDATE invoicing.invoices SET outstanding_amount = ?, status = ? WHERE id = ?::uuid',
-                    [(string) $newOut, $newStatus, $alloc['invoice_id']]
                 );
             }
 
@@ -341,20 +387,38 @@ final class InvoicingController
                 'partner_id' => $data['partner_id'],
                 'payment_method' => $data['payment_method'],
                 'payment_date' => $data['payment_date'],
+                'currency' => $currency,
+                'exchange_rate' => $exchangeRate,
                 'amount' => (string) $totalAmt->toScale(4, RoundingMode::HALF_UP),
                 'branch_id' => $branchId,
             ];
         });
 
-        // Post-commit Bridge Hook -> `bridge.invoicing_accounting` posts Cash/Bank vs AR/AP GL via Rust!
-        $bridgeOutcomes = $hookBus->dispatch('invoicing.payment.posted', $ctx, [
-            'payment' => $paymentSnapshot,
+        // 2. Single-Transaction Atomic Rust Executor: locks invoices, updates outstanding, posts GL, flips POSTED!
+        $idemKey = (string) ($request->header('Idempotency-Key') ?: "payment-post:{$paymentId}");
+        $engineSummary = $rustEngine->postPayment($ctx, $paymentId, $idemKey);
+
+        AuditLogger::record($ctx, 'POSTED', 'invoicing.payment', $paymentId, [
+            'payment_no' => $paymentSnapshot['payment_no'],
+            'payment_method' => $paymentSnapshot['payment_method'],
+            'amount' => $paymentSnapshot['amount'],
+            'currency' => $paymentSnapshot['currency'],
         ]);
 
-        $refreshed = DB::selectOne('SELECT * FROM invoicing.payment_entries WHERE id = ?::uuid', [$paymentId]);
+        // 3. Post-commit Bridge Hook (non-GL listeners)
+        $bridgeOutcomes = $hookBus->dispatch('invoicing.payment.posted', $ctx, [
+            'payment' => $paymentSnapshot,
+            'engine_summary' => $engineSummary,
+        ]);
+
+        $refreshed = TenantDb::transaction($ctx, static fn (): ?object => DB::selectOne(
+            'SELECT * FROM invoicing.payment_entries WHERE company_id = ?::uuid AND id = ?::uuid',
+            [$ctx->companyId, $paymentId]
+        ));
 
         return response()->json([
             'data' => $refreshed,
+            'engine_summary' => $engineSummary,
             'bridge_outcomes' => $bridgeOutcomes,
         ], 201);
     }
@@ -362,7 +426,7 @@ final class InvoicingController
     public function agingReport(Request $request, TenantContext $ctx): JsonResponse
     {
         $direction = (string) $request->query('direction', 'AR_SALES');
-        $rows = DB::select(
+        $rows = TenantDb::transaction($ctx, static fn (): array => DB::select(
             <<<'SQL'
             SELECT
                 p.id AS partner_id,
@@ -383,7 +447,7 @@ final class InvoicingController
             ORDER BY total_outstanding DESC
             SQL,
             [$ctx->companyId, $direction]
-        );
+        ));
 
         return response()->json(['direction' => $direction, 'data' => $rows]);
     }

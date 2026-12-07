@@ -19,3 +19,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 rust_decimal_macros = { workspace = true }
+erpqu-p2p-matcher = { workspace = true }

@@ -1,253 +1,310 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Blocks,
   Boxes,
-  CheckCircle2,
+  Building2,
   FileSpreadsheet,
+  GitFork,
   Landmark,
-  Link2,
+  Layers,
   LogOut,
   RefreshCw,
   ShoppingBag,
   ShoppingCart,
+  Sliders,
   Store,
   Users,
+  X,
 } from 'lucide-react';
-import { apiRequest, type BootstrapPayload, type ModuleManifest } from './api';
+import { AccountingPage } from './features/accounting/AccountingPage';
+import { AppStorePage } from './features/app-store/AppStorePage';
+import { InventoryPage } from './features/inventory/InventoryPage';
+import { InvoicingPage } from './features/invoicing/InvoicingPage';
+import { MasterPage } from './features/master/MasterPage';
+import { ProcurementPage } from './features/procurement/ProcurementPage';
+import { SalesPage } from './features/sales/SalesPage';
+import { StudioPage } from './features/studio/StudioPage';
+import {
+  apiRequest,
+  formatError,
+  SESSION_SCOPE_KEY,
+  SESSION_TOKEN_KEY,
+} from './lib/api';
+import type { ApiScope, BootstrapPayload, ModuleManifest } from './types/erp';
 
-type ActiveTab =
+type NavTab =
   | 'app-store'
-  | 'partners'
+  | 'master'
   | 'inventory'
   | 'sales'
   | 'procurement'
   | 'invoicing'
-  | 'accounting';
+  | 'accounting'
+  | 'studio';
 
-const DEMO_TENANT_ID = '0193a200-0000-7000-8000-000000000100';
+interface Notice {
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
 
-export default function App() {
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('erpqu_jwt'));
-  const [tenantIdInput, setTenantIdInput] = useState(DEMO_TENANT_ID);
-  const [emailInput, setEmailInput] = useState('admin@erpqu.id');
-  const [passwordInput, setPasswordInput] = useState('password');
+const POS_URL = import.meta.env.VITE_POS_URL ?? 'http://localhost:5176';
+
+function loadSavedScope(): { companyId: string | null; branchId: string | null } {
+  try {
+    const raw = sessionStorage.getItem(SESSION_SCOPE_KEY);
+    if (!raw) return { companyId: null, branchId: null };
+    const parsed = JSON.parse(raw) as { companyId?: string | null; branchId?: string | null };
+    return {
+      companyId: typeof parsed.companyId === 'string' ? parsed.companyId : null,
+      branchId: typeof parsed.branchId === 'string' ? parsed.branchId : null,
+    };
+  } catch {
+    return { companyId: null, branchId: null };
+  }
+}
+
+export function App() {
+  const [token, setToken] = useState<string | null>(() => sessionStorage.getItem(SESSION_TOKEN_KEY));
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string | null>(() => loadSavedScope().companyId);
+  const [selectedBranchId, setSelectedBranchId] = useState<string | null>(() => loadSavedScope().branchId);
+
+  // Login form (never hardcodes real passwords in bundle)
+  const [tenantId, setTenantId] = useState(
+    import.meta.env.DEV ? (import.meta.env.VITE_DEMO_TENANT_ID ?? '0193a200-0000-7000-8000-000000000100') : '',
+  );
+  const [email, setEmail] = useState(import.meta.env.DEV ? 'admin@erpqu.id' : '');
+  const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
 
-  const [catalog, setCatalog] = useState<ModuleManifest[]>([]);
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('app-store');
-  const [loading, setLoading] = useState(false);
-  const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const [manifests, setManifests] = useState<ModuleManifest[]>([]);
+  const [activeTab, setActiveTab] = useState<NavTab>('app-store');
+  const [loadingBootstrap, setLoadingBootstrap] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [notice, setNotice] = useState<Notice | null>(null);
 
-  // Domain views state
-  const [partners, setPartners] = useState<Array<Record<string, unknown>>>([]);
-  const [balances, setBalances] = useState<Array<Record<string, unknown>>>([]);
-  const [reconciliation, setReconciliation] = useState<Record<string, unknown> | null>(null);
-  const [salesOrders, setSalesOrders] = useState<Array<Record<string, unknown>>>([]);
-  const [purchaseOrders, setPurchaseOrders] = useState<Array<Record<string, unknown>>>([]);
-  const [invoices, setInvoices] = useState<Array<Record<string, unknown>>>([]);
-  const [trialBalance, setTrialBalance] = useState<{
-    is_balanced: boolean;
-    total_debit: string;
-    total_credit: string;
-    accounts: Array<Record<string, unknown>>;
-  } | null>(null);
-
-  const hasMod = useCallback(
-    (code: string) => bootstrap?.effective_modules_and_bridges.includes(code) ?? false,
-    [bootstrap],
+  const scope = useMemo<ApiScope | null>(
+    () => (token ? { token, companyId: selectedCompanyId, branchId: selectedBranchId } : null),
+    [token, selectedCompanyId, selectedBranchId],
   );
 
-  const loadBootstrapAndCatalog = useCallback(async (jwt: string) => {
-    setLoading(true);
-    try {
-      const [catRes, bootRes] = await Promise.all([
-        apiRequest<{ manifests: ModuleManifest[] }>('/api/v1/kernel/catalog', jwt),
-        apiRequest<BootstrapPayload>('/api/v1/kernel/bootstrap', jwt),
-      ]);
-      setCatalog(catRes.manifests);
-      setBootstrap(bootRes);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Session expired');
-      localStorage.removeItem('erpqu_jwt');
-      setToken(null);
-    } finally {
-      setLoading(false);
-    }
+  const notify = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    setNotice({ text, tone });
   }, []);
 
-  useEffect(() => {
-    if (token) {
-      void loadBootstrapAndCatalog(token);
-    }
-  }, [token, loadBootstrapAndCatalog]);
-
-  const loadTabData = useCallback(async () => {
-    if (!token || !bootstrap) return;
-    try {
-      if (activeTab === 'partners') {
-        const res = await apiRequest<{ data: Array<Record<string, unknown>> }>('/api/v1/master/partners', token);
-        setPartners(res.data);
-      } else if (activeTab === 'inventory' && hasMod('inventory')) {
-        const res = await apiRequest<{ data: Array<Record<string, unknown>> }>('/api/v1/inventory/balances', token);
-        setBalances(res.data);
-        if (hasMod('bridge.inventory_accounting')) {
-          const rec = await apiRequest<Record<string, unknown>>('/api/v1/bridges/inventory-accounting/reconciliation', token);
-          setReconciliation(rec);
-        } else {
-          setReconciliation(null);
-        }
-      } else if (activeTab === 'sales' && hasMod('sales')) {
-        const res = await apiRequest<{ data: Array<Record<string, unknown>> }>('/api/v1/sales/orders', token);
-        setSalesOrders(res.data);
-      } else if (activeTab === 'procurement' && hasMod('procurement')) {
-        const res = await apiRequest<{ data: Array<Record<string, unknown>> }>('/api/v1/procurement/purchase-orders', token);
-        setPurchaseOrders(res.data);
-      } else if (activeTab === 'invoicing' && hasMod('invoicing')) {
-        const res = await apiRequest<{ data: Array<Record<string, unknown>> }>('/api/v1/invoicing/invoices', token);
-        setInvoices(res.data);
-      } else if (activeTab === 'accounting' && hasMod('accounting')) {
-        const res = await apiRequest<{
-          is_balanced: boolean;
-          total_debit: string;
-          total_credit: string;
-          accounts: Array<Record<string, unknown>>;
-        }>('/api/v1/accounting/reports/trial-balance', token);
-        setTrialBalance(res);
+  const loadBootstrapAndCatalog = useCallback(
+    async (activeScope: ApiScope) => {
+      setLoadingBootstrap(true);
+      try {
+        const [boot, cat] = await Promise.all([
+          apiRequest<BootstrapPayload>('/kernel/bootstrap', {}, activeScope),
+          apiRequest<{ manifests: ModuleManifest[] }>('/kernel/catalog'),
+        ]);
+        setBootstrap(boot);
+        setManifests(cat.manifests);
+      } catch (err) {
+        notify(formatError(err), 'error');
+      } finally {
+        setLoadingBootstrap(false);
       }
-    } catch (err) {
-      setBannerMsg(err instanceof Error ? err.message : 'Failed loading module data');
-    }
-  }, [activeTab, bootstrap, hasMod, token]);
+    },
+    [notify],
+  );
 
   useEffect(() => {
-    void loadTabData();
-  }, [loadTabData]);
+    if (scope) {
+      void loadBootstrapAndCatalog(scope);
+    }
+  }, [scope, loadBootstrapAndCatalog]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
+    setLoggingIn(true);
     try {
-      const res = await apiRequest<{ access_token: string }>('/api/v1/auth/login', null, {
+      const res = await apiRequest<{
+        access_token: string;
+        context: { company_id: string; branch_id: string };
+      }>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({
-          tenant_id: tenantIdInput.trim(),
-          email: emailInput.trim(),
-          password: passwordInput,
-        }),
+        body: JSON.stringify({ tenant_id: tenantId.trim(), email: email.trim(), password }),
       });
-      localStorage.setItem('erpqu_jwt', res.access_token);
+      sessionStorage.setItem(SESSION_TOKEN_KEY, res.access_token);
+      sessionStorage.setItem(
+        SESSION_SCOPE_KEY,
+        JSON.stringify({ companyId: res.context.company_id, branchId: res.context.branch_id }),
+      );
+      setSelectedCompanyId(res.context.company_id);
+      setSelectedBranchId(res.context.branch_id);
       setToken(res.access_token);
+      setPassword('');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Login gagal');
+      setAuthError(formatError(err));
+    } finally {
+      setLoggingIn(false);
     }
   }
 
-  async function handleToggleModule(moduleCode: string, enable: boolean) {
-    if (!token) return;
-    setBannerMsg(null);
-    try {
-      const res = await apiRequest<{ effective_modules_and_bridges: string[] }>(
-        '/api/v1/kernel/modules/toggle',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({ module_code: moduleCode, is_enabled: enable }),
-        },
-      );
-      setBootstrap((prev) =>
-        prev ? { ...prev, effective_modules_and_bridges: res.effective_modules_and_bridges } : prev,
-      );
-      setBannerMsg(
-        `Modul '${moduleCode}' berhasil di-${enable ? 'aktifkan' : 'nonaktifkan'} — Auto-Bridge diperbarui otomatis!`,
-      );
-    } catch (err) {
-      setBannerMsg(err instanceof Error ? err.message : 'Gagal mengubah status modul');
-    }
+  function handleLogout() {
+    sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    sessionStorage.removeItem(SESSION_SCOPE_KEY);
+    setToken(null);
+    setBootstrap(null);
+    setSelectedCompanyId(null);
+    setSelectedBranchId(null);
+    setNotice(null);
   }
 
-  if (!token) {
+  function handleSwitchCompany(nextCompanyId: string) {
+    setSelectedCompanyId(nextCompanyId);
+    setSelectedBranchId(null);
+    sessionStorage.setItem(SESSION_SCOPE_KEY, JSON.stringify({ companyId: nextCompanyId, branchId: null }));
+    setNotice({ text: 'Beralih perusahaan aktif — menyegarkan konteks RLS & lisensi modul...', tone: 'info' });
+  }
+
+  function handleSwitchBranch(nextBranchId: string) {
+    setSelectedBranchId(nextBranchId);
+    sessionStorage.setItem(
+      SESSION_SCOPE_KEY,
+      JSON.stringify({ companyId: selectedCompanyId ?? bootstrap?.company?.id ?? null, branchId: nextBranchId }),
+    );
+    setNotice({ text: 'Cabang aktif diperbarui.', tone: 'info' });
+  }
+
+  const effectiveSet = new Set(bootstrap?.effective_modules_and_bridges ?? []);
+  const hasMod = (code: string) => effectiveSet.has(code);
+
+  // If currently active commercial module gets disabled, safely navigate back to App Store
+  useEffect(() => {
+    if (!bootstrap) return;
+    if (
+      (activeTab === 'inventory' && !hasMod('inventory')) ||
+      (activeTab === 'sales' && !hasMod('sales')) ||
+      (activeTab === 'procurement' && !hasMod('procurement')) ||
+      (activeTab === 'invoicing' && !hasMod('invoicing')) ||
+      (activeTab === 'accounting' && !hasMod('accounting'))
+    ) {
+      setActiveTab('app-store');
+    }
+  }, [bootstrap, activeTab]);
+
+  if (!token || !scope) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-900 p-4">
-        <div className="w-full max-w-md rounded-2xl bg-white p-8 shadow-2xl">
-          <div className="mb-6">
-            <span className="inline-block rounded-full bg-indigo-100 px-3 py-1 text-xs font-semibold text-indigo-700">
-              Dual-Engine ERP (Laravel 12 + Rust)
-            </span>
-            <h1 className="mt-2 text-2xl font-bold text-slate-900">ErpQu Enterprise</h1>
-            <p className="text-sm text-slate-500">
-              Composable ERP — Odoo Modularity × ERPNext Metadata × SAP FI/CO Governance
-            </p>
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-md rounded-2xl bg-white p-8 shadow-2xl space-y-5"
+        >
+          <div className="flex items-center gap-3">
+            <div className="h-11 w-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-xl">
+              E
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-slate-900">ErpQu Enterprise</h1>
+              <p className="text-xs text-slate-500">Dual-Engine Modular ERP • Laravel 12 + Rust + PG17 RLS</p>
+            </div>
           </div>
 
           {authError && (
-            <div className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700 border border-red-200">
+            <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 font-medium">
               {authError}
             </div>
           )}
 
-          <form onSubmit={handleLogin} className="space-y-4">
+          <div className="space-y-3">
             <div>
-              <label className="block text-xs font-semibold uppercase text-slate-600">Tenant UUID</label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Tenant UUID</label>
               <input
-                value={tenantIdInput}
-                onChange={(e) => setTenantIdInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
                 required
+                value={tenantId}
+                onChange={(e) => setTenantId(e.target.value)}
+                placeholder="0193a200-0000-7000-8000-000000000100"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold uppercase text-slate-600">Email</label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Email Akun</label>
               <input
                 type="email"
-                value={emailInput}
-                onChange={(e) => setEmailInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="nama@perusahaan.id"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold uppercase text-slate-600">Password</label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Kata Sandi</label>
               <input
                 type="password"
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Masukkan kata sandi"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
-            <button
-              type="submit"
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 cursor-pointer"
-            >
-              Masuk ke Workspace RLS
-            </button>
-          </form>
-        </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loggingIn}
+            className="w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+          >
+            {loggingIn ? 'Memverifikasi RLS & RBAC...' : 'Masuk ke ErpQu Backoffice'}
+          </button>
+        </form>
       </div>
     );
   }
 
-  const sellableModules = catalog.filter((m) => m.type === 'module');
-  const autoBridges = catalog.filter((m) => m.type === 'bridge');
+  const pageTitleMap: Record<NavTab, string> = {
+    'app-store': 'App Store Modul Komersial & Auto-Bridge Engine',
+    master: 'Ring 0 Master Data — Partners & Multi-UoM Catalog',
+    inventory: 'Inventory Multi-UoM, ATP, Immutable SLE & Rekonsiliasi GL',
+    sales: 'Sales & Distribusi Grosir (Order-to-Cash)',
+    procurement: 'Procurement, 3-Way Match & Landed Cost (Procure-to-Pay)',
+    invoicing: 'Invoicing AR/AP, Multi-Currency Payment & Aging',
+    accounting: 'Enterprise Accounting FI/CO (SAP Matrix & Rust GL Engine)',
+    studio: 'Clean-Core Studio, Twig Print Sandbox & Immutable Audit Trail',
+  };
+
+  const scopeKey = `${selectedCompanyId ?? bootstrap?.company?.id ?? 'co'}-${selectedBranchId ?? bootstrap?.active_branch_id ?? 'br'}-${refreshTick}`;
 
   return (
     <div className="min-h-screen flex bg-slate-100">
-      {/* Dynamic Composable Sidebar — ONLY renders purchased/enabled modules! */}
-      <aside className="w-68 bg-slate-900 text-slate-200 flex flex-col justify-between p-4 shrink-0">
-        <div>
-          <div className="px-2 py-3 border-b border-slate-800">
-            <div className="text-lg font-bold text-white">ErpQu Enterprise</div>
-            <div className="text-xs text-slate-400 truncate">
-              {bootstrap?.company?.legal_name ?? 'Loading...'}
-            </div>
-            <div className="mt-1 inline-flex items-center gap-1 rounded bg-emerald-950 px-2 py-0.5 text-[11px] text-emerald-400 border border-emerald-800">
-              RLS Isolated • {bootstrap?.company?.costing_method}
+      {/* Dynamic Licensed Sidebar */}
+      <aside className="w-72 shrink-0 bg-slate-950 text-slate-200 flex flex-col justify-between p-4">
+        <div className="space-y-5">
+          <div className="flex items-center gap-2.5 px-2">
+            <Layers className="w-6 h-6 text-indigo-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-bold text-white leading-tight">ErpQu Platform</div>
+              <div className="text-[11px] text-slate-400 truncate">
+                {bootstrap?.company?.legal_name ?? 'Memuat konteks...'}
+              </div>
+              {bootstrap?.roles && bootstrap.roles.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {bootstrap.roles.map((r) => (
+                    <span
+                      key={r}
+                      className="rounded bg-indigo-900/80 px-1.5 py-0.5 text-[10px] font-mono text-indigo-200"
+                    >
+                      {r}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <nav className="mt-4 space-y-1 text-sm">
+          <nav className="space-y-1 text-sm">
+            <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Ring 0 Platform Core
+            </div>
             <button
+              type="button"
               onClick={() => setActiveTab('app-store')}
               className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                 activeTab === 'app-store' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
@@ -255,22 +312,32 @@ export default function App() {
             >
               <Blocks className="w-4 h-4" /> Modul & Auto-Bridge Store
             </button>
-
             <button
-              onClick={() => setActiveTab('partners')}
+              type="button"
+              onClick={() => setActiveTab('master')}
               className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
-                activeTab === 'partners' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
+                activeTab === 'master' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
               }`}
             >
-              <Users className="w-4 h-4" /> Unified Business Partners
+              <Users className="w-4 h-4" /> Partners & Multi-UoM Items
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('studio')}
+              className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
+                activeTab === 'studio' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
+              }`}
+            >
+              <Sliders className="w-4 h-4" /> Clean-Core Studio & Audit
             </button>
 
-            <div className="pt-3 pb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            <div className="pt-4 pb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
               Modul Komersial Aktif
             </div>
 
             {hasMod('inventory') && (
               <button
+                type="button"
                 onClick={() => setActiveTab('inventory')}
                 className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                   activeTab === 'inventory' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
@@ -282,6 +349,7 @@ export default function App() {
 
             {hasMod('sales') && (
               <button
+                type="button"
                 onClick={() => setActiveTab('sales')}
                 className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                   activeTab === 'sales' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
@@ -293,40 +361,43 @@ export default function App() {
 
             {hasMod('procurement') && (
               <button
+                type="button"
                 onClick={() => setActiveTab('procurement')}
                 className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                   activeTab === 'procurement' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
                 }`}
               >
-                <ShoppingBag className="w-4 h-4" /> Procurement (P2P)
+                <ShoppingBag className="w-4 h-4" /> Procurement & Landed Cost
               </button>
             )}
 
             {hasMod('invoicing') && (
               <button
+                type="button"
                 onClick={() => setActiveTab('invoicing')}
                 className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                   activeTab === 'invoicing' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
                 }`}
               >
-                <FileSpreadsheet className="w-4 h-4" /> Invoicing & AR/AP (Lite)
+                <FileSpreadsheet className="w-4 h-4" /> Invoicing AR/AP & Aging
               </button>
             )}
 
             {hasMod('accounting') && (
               <button
+                type="button"
                 onClick={() => setActiveTab('accounting')}
                 className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left cursor-pointer ${
                   activeTab === 'accounting' ? 'bg-indigo-600 text-white font-medium' : 'hover:bg-slate-800'
                 }`}
               >
-                <Landmark className="w-4 h-4" /> Accounting FI/CO (SAP)
+                <Landmark className="w-4 h-4" /> Accounting FI/CO (Rust GL)
               </button>
             )}
 
             {hasMod('pos') && (
               <a
-                href="http://localhost:5176"
+                href={POS_URL}
                 target="_blank"
                 rel="noreferrer"
                 className="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-amber-300 hover:bg-slate-800"
@@ -338,10 +409,8 @@ export default function App() {
         </div>
 
         <button
-          onClick={() => {
-            localStorage.removeItem('erpqu_jwt');
-            setToken(null);
-          }}
+          type="button"
+          onClick={handleLogout}
           className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
         >
           <LogOut className="w-4 h-4" /> Keluar Sesi
@@ -349,289 +418,118 @@ export default function App() {
       </aside>
 
       {/* Main Workspace */}
-      <main className="flex-1 p-8 overflow-y-auto">
-        <div className="flex items-center justify-between mb-6">
+      <main className="flex-1 p-6 lg:p-8 overflow-y-auto min-w-0">
+        <header className="flex flex-wrap items-center justify-between gap-4 mb-6">
           <div>
-            <h2 className="text-2xl font-bold text-slate-900">
-              {activeTab === 'app-store' && 'App Store Modul Komersial & Auto-Bridge Engine'}
-              {activeTab === 'partners' && 'Master Unified Business Partners (Ring 0)'}
-              {activeTab === 'inventory' && 'Inventory Saldo Multi-UoM, ATP & Rekonsiliasi GL'}
-              {activeTab === 'sales' && 'Sales & Distribusi Grosir (Order-to-Cash)'}
-              {activeTab === 'procurement' && 'Procurement & 3-Way Matching (Procure-to-Pay)'}
-              {activeTab === 'invoicing' && 'Invoicing Lite (AR/AP Mandiri Tanpa Wajib COA)'}
-              {activeTab === 'accounting' && 'Enterprise Accounting FI/CO & Trial Balance (Rust GL)'}
-            </h2>
-            <p className="text-sm text-slate-500">
-              Cabang Aktif: {bootstrap?.branches?.[0]?.name ?? '-'} ({bootstrap?.company?.code})
+            <h2 className="text-xl lg:text-2xl font-bold text-slate-900">{pageTitleMap[activeTab]}</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Costing: <strong className="font-mono">{bootstrap?.company?.costing_method ?? '-'}</strong> • Base
+              Currency: <strong className="font-mono">{bootstrap?.company?.base_currency ?? 'IDR'}</strong>
             </p>
           </div>
-          <button
-            onClick={() => token && void loadBootstrapAndCatalog(token).then(loadTabData)}
-            disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium hover:bg-slate-50 cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Segarkan
-          </button>
-        </div>
 
-        {bannerMsg && (
-          <div className="mb-6 rounded-xl bg-indigo-50 border border-indigo-200 px-4 py-3 text-sm text-indigo-900">
-            {bannerMsg}
-          </div>
-        )}
-
-        {activeTab === 'app-store' && (
-          <div className="space-y-8">
-            <section>
-              <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500 mb-3">
-                1. Modul Komersial (Bisa Dibeli & Diaktifkan Satuan oleh Pelanggan)
-              </h3>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {sellableModules.map((mod) => {
-                  const enabled = hasMod(mod.id);
-                  return (
-                    <div
-                      key={mod.id}
-                      className={`rounded-xl border p-5 bg-white shadow-xs transition ${
-                        enabled ? 'border-indigo-500 ring-1 ring-indigo-500' : 'border-slate-200'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between">
-                        <div>
-                          <span className="text-xs font-mono uppercase text-slate-400">
-                            Ring {mod.ring} • {mod.id}
-                          </span>
-                          <h4 className="font-bold text-slate-900 mt-0.5">{mod.name}</h4>
-                        </div>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                            enabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {enabled ? 'AKTIF' : 'NONAKTIF'}
-                        </span>
-                      </div>
-                      <p className="mt-2 text-xs text-slate-600 leading-relaxed">{mod.description}</p>
-                      <button
-                        onClick={() => void handleToggleModule(mod.id, !enabled)}
-                        className={`mt-4 w-full rounded-lg px-3 py-2 text-xs font-semibold cursor-pointer ${
-                          enabled
-                            ? 'bg-slate-100 text-slate-700 hover:bg-red-50 hover:text-red-700'
-                            : 'bg-indigo-600 text-white hover:bg-indigo-700'
-                        }`}
-                      >
-                        {enabled ? 'Nonaktifkan Modul' : 'Aktifkan / Beli Modul'}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            <section>
-              <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500 mb-3">
-                2. Status Auto-Bridge Modules (Otomatis Menyala Saat Kedua Modul Terpenuhi)
-              </h3>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {autoBridges.map((br) => {
-                  const active = hasMod(br.id);
-                  return (
-                    <div
-                      key={br.id}
-                      className={`flex items-start gap-3 rounded-xl border p-4 ${
-                        active
-                          ? 'bg-emerald-50/70 border-emerald-300'
-                          : 'bg-slate-50 border-slate-200 opacity-65'
-                      }`}
-                    >
-                      {active ? (
-                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                      ) : (
-                        <Link2 className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
-                      )}
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-sm text-slate-900">{br.name}</span>
-                          <span className="text-[11px] font-mono text-slate-500">
-                            [{br.requires.join(' + ')}]
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 mt-0.5">{br.description}</p>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {activeTab === 'inventory' && (
-          <div className="space-y-6">
-            {reconciliation && (
-              <div className="rounded-xl bg-emerald-50 border border-emerald-300 p-4 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-bold uppercase text-emerald-800">
-                    Audit Rekonsiliasi Bridge `inventory_accounting` (Sub-Ledger vs Buku Besar GL)
-                  </div>
-                  <div className="text-sm text-emerald-950 mt-1">
-                    Nilai Kartu Stok: <strong>Rp {String(reconciliation.subledger_stock_value)}</strong> •
-                    Saldo Akun Persediaan GL: <strong>Rp {String(reconciliation.gl_inventory_asset_balance)}</strong> •
-                    Selisih: <strong>Rp {String(reconciliation.variance)}</strong>
-                  </div>
-                </div>
-                <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-bold text-white">
-                  {reconciliation.is_reconciled ? '100% RECONCILED' : 'VARIANCE DETECTED'}
-                </span>
-              </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Multi-Company Switcher (X-Company-Id) */}
+            {bootstrap && bootstrap.accessible_companies.length > 0 && (
+              <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <Building2 className="h-3.5 w-3.5 text-indigo-600" />
+                <select
+                  value={selectedCompanyId ?? bootstrap.company?.id ?? ''}
+                  onChange={(e) => handleSwitchCompany(e.target.value)}
+                  className="bg-transparent font-semibold text-slate-800 focus:outline-none"
+                  aria-label="Pilih Perusahaan Aktif"
+                >
+                  {bootstrap.accessible_companies.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.code} — {c.legal_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
 
-            <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 border-b border-slate-200 text-left text-xs uppercase text-slate-500">
-                  <tr>
-                    <th className="p-3.5">Gudang</th>
-                    <th className="p-3.5">SKU / Nama Barang</th>
-                    <th className="p-3.5 text-right">On Hand (Base)</th>
-                    <th className="p-3.5 text-right">Reserved (SO)</th>
-                    <th className="p-3.5 text-right">Available (ATP)</th>
-                    <th className="p-3.5 text-right">HPP Rata-Rata</th>
-                    <th className="p-3.5 text-right">Nilai Persediaan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {balances.map((b, i) => (
-                    <tr key={i}>
-                      <td className="p-3.5 font-mono text-xs">{String(b.warehouse_code)}</td>
-                      <td className="p-3.5">
-                        <div className="font-medium">{String(b.item_name)}</div>
-                        <div className="text-xs text-slate-400 font-mono">{String(b.sku)}</div>
-                      </td>
-                      <td className="p-3.5 text-right font-mono">
-                        {Number(b.qty_on_hand).toLocaleString('id-ID')} {String(b.base_uom_code)}
-                      </td>
-                      <td className="p-3.5 text-right font-mono text-amber-700">
-                        {Number(b.qty_reserved).toLocaleString('id-ID')}
-                      </td>
-                      <td className="p-3.5 text-right font-mono font-bold text-emerald-700">
-                        {Number(b.qty_available_atp).toLocaleString('id-ID')}
-                      </td>
-                      <td className="p-3.5 text-right font-mono">
-                        Rp {Number(b.moving_avg_cost).toLocaleString('id-ID')}
-                      </td>
-                      <td className="p-3.5 text-right font-mono font-semibold">
-                        Rp {Number(b.stock_value).toLocaleString('id-ID')}
-                      </td>
-                    </tr>
+            {/* Multi-Branch Switcher (X-Branch-Id) */}
+            {bootstrap && bootstrap.branches.length > 0 && (
+              <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <GitFork className="h-3.5 w-3.5 text-emerald-600" />
+                <select
+                  value={selectedBranchId ?? bootstrap.active_branch_id ?? bootstrap.branches[0]?.id ?? ''}
+                  onChange={(e) => handleSwitchBranch(e.target.value)}
+                  className="bg-transparent font-semibold text-slate-800 focus:outline-none"
+                  aria-label="Pilih Cabang Aktif"
+                >
+                  {bootstrap.branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.code} — {b.name}
+                    </option>
                   ))}
-                  {balances.length === 0 && (
-                    <tr>
-                      <td colSpan={7} className="p-6 text-center text-slate-400">
-                        Belum ada saldo stok tercatat.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                </select>
+              </label>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                void loadBootstrapAndCatalog(scope);
+                setRefreshTick((t) => t + 1);
+              }}
+              disabled={loadingBootstrap}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingBootstrap ? 'animate-spin' : ''}`} /> Segarkan
+            </button>
+          </div>
+        </header>
+
+        {notice && (
+          <div
+            className={`mb-5 flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+              notice.tone === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-900'
+                : notice.tone === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+            }`}
+          >
+            <span className="font-medium">{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="shrink-0 opacity-60 hover:opacity-100 cursor-pointer"
+              aria-label="Tutup notifikasi"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         )}
 
-        {activeTab === 'accounting' && trialBalance && (
-          <div className="space-y-4">
-            <div className="rounded-xl bg-white border border-slate-200 p-4 flex items-center justify-between">
-              <div className="text-sm">
-                Total Debit: <strong className="font-mono">Rp {Number(trialBalance.total_debit).toLocaleString('id-ID')}</strong> •
-                Total Kredit: <strong className="font-mono">Rp {Number(trialBalance.total_credit).toLocaleString('id-ID')}</strong>
-              </div>
-              <span className="rounded-full bg-indigo-100 px-3 py-1 text-xs font-bold text-indigo-800">
-                {trialBalance.is_balanced ? '∑ DEBIT = ∑ KREDIT (SEIMBANG)' : 'TIDAK SEIMBANG'}
-              </span>
-            </div>
-
-            <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 border-b border-slate-200 text-left text-xs uppercase text-slate-500">
-                  <tr>
-                    <th className="p-3.5">Kode Akun</th>
-                    <th className="p-3.5">Nama Akun (COA PSAK)</th>
-                    <th className="p-3.5">Tipe</th>
-                    <th className="p-3.5 text-right">Mutasi Debit</th>
-                    <th className="p-3.5 text-right">Mutasi Kredit</th>
-                    <th className="p-3.5 text-right">Saldo Bersih</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {trialBalance.accounts.map((acc, idx) => (
-                    <tr key={idx}>
-                      <td className="p-3.5 font-mono font-semibold">{String(acc.account_code)}</td>
-                      <td className="p-3.5">{String(acc.account_name)}</td>
-                      <td className="p-3.5 text-xs font-mono text-slate-500">{String(acc.root_type)}</td>
-                      <td className="p-3.5 text-right font-mono">
-                        Rp {Number(acc.total_debit).toLocaleString('id-ID')}
-                      </td>
-                      <td className="p-3.5 text-right font-mono">
-                        Rp {Number(acc.total_credit).toLocaleString('id-ID')}
-                      </td>
-                      <td className="p-3.5 text-right font-mono font-semibold">
-                        Rp {Number(acc.net_balance).toLocaleString('id-ID')}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {activeTab === 'partners' && (
-          <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-left text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="p-3.5">Kode</th>
-                  <th className="p-3.5">Nama Partner</th>
-                  <th className="p-3.5">Peran</th>
-                  <th className="p-3.5">Grup / Segmen</th>
-                  <th className="p-3.5 text-right">Limit Kredit</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {partners.map((p, i) => (
-                  <tr key={i}>
-                    <td className="p-3.5 font-mono text-xs">{String(p.code)}</td>
-                    <td className="p-3.5 font-medium">{String(p.name)}</td>
-                    <td className="p-3.5 text-xs">
-                      {p.is_customer ? 'Customer ' : ''}
-                      {p.is_vendor ? 'Vendor' : ''}
-                    </td>
-                    <td className="p-3.5 font-mono text-xs">{String(p.partner_group)}</td>
-                    <td className="p-3.5 text-right font-mono">
-                      Rp {Number(p.credit_limit ?? 0).toLocaleString('id-ID')}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {(activeTab === 'sales' || activeTab === 'procurement' || activeTab === 'invoicing') && (
-          <div className="rounded-xl bg-white border border-slate-200 p-6">
-            <pre className="text-xs font-mono text-slate-700 overflow-x-auto">
-              {JSON.stringify(
-                activeTab === 'sales'
-                  ? salesOrders
-                  : activeTab === 'procurement'
-                    ? purchaseOrders
-                    : invoices,
-                null,
-                2,
-              )}
-            </pre>
-          </div>
-        )}
+        <div key={scopeKey}>
+          {activeTab === 'app-store' && (
+            <AppStorePage
+              scope={scope}
+              manifests={manifests}
+              bootstrap={bootstrap}
+              onRefreshBootstrap={() => loadBootstrapAndCatalog(scope)}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'master' && <MasterPage scope={scope} bootstrap={bootstrap} onNotify={notify} />}
+          {activeTab === 'sales' && <SalesPage scope={scope} bootstrap={bootstrap} onNotify={notify} />}
+          {activeTab === 'procurement' && <ProcurementPage scope={scope} bootstrap={bootstrap} onNotify={notify} />}
+          {activeTab === 'inventory' && <InventoryPage scope={scope} bootstrap={bootstrap} onNotify={notify} />}
+          {activeTab === 'invoicing' && <InvoicingPage scope={scope} bootstrap={bootstrap} onNotify={notify} />}
+          {activeTab === 'accounting' && <AccountingPage scope={scope} onNotify={notify} />}
+          {activeTab === 'studio' && (
+            <StudioPage
+              scope={scope}
+              onRefreshBootstrap={() => loadBootstrapAndCatalog(scope)}
+              onNotify={notify}
+            />
+          )}
+        </div>
       </main>
     </div>
   );
 }
+
+export default App;

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ErpQu\Bridges\PosInventory;
 
 use ErpQu\Platform\Kernel\TenantContext;
+use ErpQu\Platform\Kernel\TenantDb;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
@@ -19,9 +20,9 @@ final class PosInventoryBridgeProvider extends ServiceProvider
     public function boot(): void
     {
         Route::prefix('api/v1/bridges/pos-inventory')
-            ->middleware(['api', 'erpqu.auth', 'erpqu.module:bridge.pos_inventory'])
+            ->middleware(['api', 'erpqu.auth', 'erpqu.module:bridge.pos_inventory', 'erpqu.perm:pos.shifts.operate'])
             ->get('/shifts/{shiftId}/shortage-reconciliations', function (string $shiftId, TenantContext $ctx): JsonResponse {
-                $rows = DB::select(
+                $rows = TenantDb::transaction($ctx, static fn (): array => DB::select(
                     <<<'SQL'
                     SELECT id, receipt_no, sold_at, grand_total, stock_sync_status
                     FROM pos.transactions
@@ -31,7 +32,7 @@ final class PosInventoryBridgeProvider extends ServiceProvider
                     ORDER BY sold_at ASC
                     SQL,
                     [$ctx->companyId, $shiftId]
-                );
+                ));
 
                 return response()->json(['data' => $rows]);
             });

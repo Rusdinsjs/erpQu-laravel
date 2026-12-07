@@ -49,6 +49,38 @@ BEGIN
         RAISE EXCEPTION 'SECURITY GATE FAILED: Role erpqu_app lacks USAGE privilege on schemas: %', v_missing_schema_grant;
     END IF;
 
-    RAISE NOTICE 'PASSED: All 8 schemas, grants, ENABLE/FORCE RLS, and tenant isolation policies verified 100%%!';
+    -- 4. Verify runtime role `erpqu_app` strictly enforces least-privilege (NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE)
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_roles
+        WHERE rolname = 'erpqu_app'
+          AND NOT rolsuper
+          AND NOT rolbypassrls
+          AND NOT rolcreatedb
+          AND NOT rolcreaterole
+    ) THEN
+        RAISE EXCEPTION 'SECURITY GATE FAILED: Role erpqu_app must exist with NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE!';
+    END IF;
+
+    -- 5. Verify 100% Append-Only Immutable Ledgers (erpqu_app MUST NOT have UPDATE or DELETE on ledgers/audit_logs)
+    SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ')
+    INTO v_missing_rls
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE (
+        (n.nspname = 'accounting' AND (c.relname = 'gl_entries' OR c.relname LIKE 'gl_entries_p%'))
+        OR (n.nspname = 'inventory' AND (c.relname = 'stock_ledger_entries' OR c.relname LIKE 'stock_ledger_entries_p%'))
+        OR (n.nspname = 'kernel' AND c.relname = 'audit_logs')
+    )
+      AND c.relkind IN ('r', 'p')
+      AND (
+          has_table_privilege('erpqu_app', c.oid, 'UPDATE')
+          OR has_table_privilege('erpqu_app', c.oid, 'DELETE')
+      );
+
+    IF v_missing_rls IS NOT NULL THEN
+        RAISE EXCEPTION 'SECURITY GATE FAILED: Immutable ledger tables still grant UPDATE/DELETE to erpqu_app: %', v_missing_rls;
+    END IF;
+
+    RAISE NOTICE 'PASSED: All 8 schemas, least-privilege role flags, append-only ledger immutability, grants, ENABLE/FORCE RLS, and tenant isolation policies verified 100%%!';
 END
 $$;

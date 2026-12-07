@@ -61,6 +61,14 @@ services:
     volumes:
       - ../backend-laravel:/app
     environment:
+      APP_ENV: ${APP_ENV:-local}
+      APP_DEBUG: ${APP_DEBUG:-true}
+      CACHE_STORE: redis
+      SESSION_DRIVER: redis
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-change_me_redis_dev_only}
       DB_CONNECTION: pgsql
       DB_HOST: postgres
       DB_PORT: 5432
@@ -68,13 +76,22 @@ services:
       DB_USERNAME: ${DB_APP_USER:-erpqu_app}
       DB_PASSWORD: ${DB_APP_PASSWORD:-change_me_app_dev_only}
       ENGINE_HTTP_RPC_URL: http://host.docker.internal:50052
+      POS_GATEWAY_URL: http://host.docker.internal:${POS_GATEWAY_PORT:-8185}
       INTERNAL_RPC_SHARED_SECRET: ${INTERNAL_RPC_SHARED_SECRET:-change_me_min_32_chars_internal_rpc_hmac_secret}
       JWT_SECRET: ${JWT_SECRET:-erpqu-dev-default-jwt-secret-key-min-32-chars}
+      ERPQU_ALLOW_DEV_SECRETS: ${ERPQU_ALLOW_DEV_SECRETS:-true}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "php -r \"exit(@file_get_contents('http://127.0.0.1:8085/up') === false ? 1 : 0);\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     ports:
       - "${LARAVEL_PORT:-8085}:8085"
 

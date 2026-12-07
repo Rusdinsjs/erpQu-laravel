@@ -7,13 +7,15 @@ namespace ErpQu\Platform\Kernel;
 use Illuminate\Support\Str;
 
 /**
- * Verified Multi-Tenant & Organizational Context for the active HTTP/Queue request.
+ * Verified Multi-Tenant, Organizational & RBAC Context for the active HTTP/Queue request.
  * Signs internal RPC payloads with HMAC-SHA256 matching `erpqu-db-rls` in Rust byte-for-byte.
  */
 final readonly class TenantContext
 {
     /**
      * @param list<string> $effectiveModules Includes both licensed commercial modules and active Auto-Bridges
+     * @param list<string> $roles Authorized role codes in the active company/branch scope
+     * @param list<string> $permissions Granted permission strings (supports `*` and `module.*` wildcards)
      */
     public function __construct(
         public string $tenantId,
@@ -22,6 +24,8 @@ final readonly class TenantContext
         public string $actorUserId,
         public array $effectiveModules = [],
         public string $requestId = '',
+        public array $roles = [],
+        public array $permissions = [],
     ) {
     }
 
@@ -34,12 +38,36 @@ final readonly class TenantContext
             actorUserId: $this->actorUserId,
             effectiveModules: $this->effectiveModules,
             requestId: $this->requestId !== '' ? $this->requestId : (string) Str::uuid7(),
+            roles: $this->roles,
+            permissions: $this->permissions,
         );
     }
 
     public function hasModuleOrBridge(string $code): bool
     {
         return in_array($code, $this->effectiveModules, true);
+    }
+
+    public function hasRole(string $roleCode): bool
+    {
+        return in_array($roleCode, $this->roles, true);
+    }
+
+    public function hasPermission(string $permission): bool
+    {
+        foreach ($this->permissions as $granted) {
+            if ($granted === '*' || $granted === $permission) {
+                return true;
+            }
+            if (str_ends_with($granted, '.*')) {
+                $prefix = substr($granted, 0, -1); // e.g. "sales."
+                if (str_starts_with($permission, $prefix)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public function computeHmacHex(string $sharedSecret, string $reqId): string

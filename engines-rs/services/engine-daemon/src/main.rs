@@ -6,13 +6,14 @@
 use chrono::NaiveDate;
 use erpqu_db_rls::{RlsTransaction, VerifiedTenantContext};
 use erpqu_gl_engine::{
-    backfill_invoicing_history_in_tx, post_accounting_voucher_in_tx,
-    reverse_accounting_voucher_in_tx, DeterminationQuery, PostVoucherCommand,
+    backfill_invoicing_history_in_tx, post_accounting_voucher_in_tx, post_invoice_in_tx,
+    post_payment_in_tx, reverse_accounting_voucher_in_tx, DeterminationQuery, PostVoucherCommand,
 };
 use erpqu_p2p_matcher::{validate_purchase_match_in_tx, MatchPolicy, PurchaseMatchCommand};
 use erpqu_stock_engine::{
-    post_stock_document_in_tx, release_atp_reservation_in_tx, reserve_atp_stock_in_tx,
-    reverse_stock_document_in_tx, run_valuation_repost_in_tx, AtpLineInput,
+    fulfill_atp_reservation_in_tx, post_landed_cost_in_tx, post_stock_document_in_tx,
+    release_atp_reservation_in_tx, reserve_atp_stock_in_tx, reverse_stock_document_in_tx,
+    run_valuation_repost_in_tx, AtpLineInput,
 };
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
@@ -24,6 +25,7 @@ use tonic::{transport::Server, Request, Response, Status};
 use uuid::Uuid;
 
 pub mod http_rpc;
+pub mod outbox_relay;
 
 pub mod pb {
     tonic::include_proto!("erpqu.contracts.v1");
@@ -243,6 +245,47 @@ impl StockEngineService for EngineState {
         }))
     }
 
+    async fn fulfill_atp_reservation(
+        &self,
+        request: Request<FulfillAtpReservationRequest>,
+    ) -> Result<Response<ReleaseAtpReservationResponse>, Status> {
+        let req = request.into_inner();
+        let ctx = self.verify_context(req.context.as_ref())?;
+        let source_id = Self::parse_uuid("source_id", &req.source_id)?;
+
+        let mut lines = Vec::with_capacity(req.delivered_lines.len());
+        for l in req.delivered_lines {
+            lines.push(AtpLineInput {
+                warehouse_id: Self::parse_uuid("warehouse_id", &l.warehouse_id)?,
+                item_id: Self::parse_uuid("item_id", &l.item_id)?,
+                batch_no: l.batch_no,
+                base_qty_requested: Self::parse_decimal(
+                    "base_qty_requested",
+                    &l.base_qty_requested,
+                )?,
+            });
+        }
+
+        let mut rls_tx = RlsTransaction::begin(&self.pool, ctx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let count =
+            fulfill_atp_reservation_in_tx(&mut rls_tx, &req.source_doctype, source_id, lines)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+
+        rls_tx
+            .commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(ReleaseAtpReservationResponse {
+            released: count > 0,
+            released_line_count: count,
+        }))
+    }
+
     async fn release_atp_reservation(
         &self,
         request: Request<ReleaseAtpReservationRequest>,
@@ -281,9 +324,13 @@ impl StockEngineService for EngineState {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let (processed, rows) = run_valuation_repost_in_tx(&mut rls_tx, req.max_queue_items.max(1))
-            .await
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let (processed, rows) = run_valuation_repost_in_tx(
+            &mut rls_tx,
+            req.max_queue_items.max(1),
+            req.post_cogs_adjustment_gl,
+        )
+        .await
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         rls_tx
             .commit()
@@ -293,6 +340,51 @@ impl StockEngineService for EngineState {
         Ok(Response::new(RunValuationRepostResponse {
             processed_items: processed,
             recalculated_ledger_rows: rows,
+        }))
+    }
+
+    async fn post_landed_cost(
+        &self,
+        request: Request<PostLandedCostRequest>,
+    ) -> Result<Response<PostingSummary>, Status> {
+        let req = request.into_inner();
+        let ctx = self.verify_context(req.context.as_ref())?;
+        let voucher_id = Self::parse_uuid("voucher_id", &req.voucher_id)?;
+
+        let mut rls_tx = RlsTransaction::begin(&self.pool, ctx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let out = post_landed_cost_in_tx(
+            &mut rls_tx,
+            voucher_id,
+            &req.idempotency_key,
+            req.post_accounting_gl,
+        )
+        .await
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+
+        rls_tx
+            .commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(PostingSummary {
+            success: true,
+            document_id: out.voucher_id.to_string(),
+            document_no: out.voucher_no,
+            new_status: out.new_status,
+            gl_posted: out.gl_posted,
+            stock_ledger_entry_ids: out
+                .adjustment_sle_ids
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect(),
+            gl_entry_ids: out
+                .gl_entry_ids
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect(),
         }))
     }
 }
@@ -352,7 +444,7 @@ impl GlEngineService for EngineState {
                 warehouse_id: Self::parse_opt_uuid("warehouse_id", &l.warehouse_id)?,
                 item_category_id: Self::parse_opt_uuid("item_category_id", &l.item_category_id)?,
                 partner_group: (!l.partner_group.is_empty()).then_some(l.partner_group),
-                payment_method: None,
+                payment_method: (!l.payment_method.is_empty()).then_some(l.payment_method),
                 cost_center_id: Self::parse_opt_uuid("cost_center_id", &l.cost_center_id)?,
                 party_type: (!l.party_type.is_empty()).then_some(l.party_type),
                 party_id: Self::parse_opt_uuid("party_id", &l.party_id)?,
@@ -391,6 +483,89 @@ impl GlEngineService for EngineState {
             document_no: out.voucher_no,
             new_status: "POSTED".to_string(),
             gl_posted: true,
+            stock_ledger_entry_ids: Vec::new(),
+            gl_entry_ids: out
+                .gl_entry_ids
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect(),
+        }))
+    }
+
+    async fn post_invoice(
+        &self,
+        request: Request<PostInvoiceRequest>,
+    ) -> Result<Response<PostingSummary>, Status> {
+        let req = request.into_inner();
+        let ctx = self.verify_context(req.context.as_ref())?;
+        let inv_id = Self::parse_uuid("invoice_id", &req.invoice_id)?;
+
+        let mut rls_tx = RlsTransaction::begin(&self.pool, ctx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let out = post_invoice_in_tx(
+            &mut rls_tx,
+            inv_id,
+            &req.idempotency_key,
+            req.post_accounting_gl,
+            req.inventory_module_enabled,
+        )
+        .await
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+
+        rls_tx
+            .commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(PostingSummary {
+            success: true,
+            document_id: out.document_id.to_string(),
+            document_no: out.document_no,
+            new_status: out.new_status,
+            gl_posted: out.gl_posted,
+            stock_ledger_entry_ids: Vec::new(),
+            gl_entry_ids: out
+                .gl_entry_ids
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect(),
+        }))
+    }
+
+    async fn post_payment(
+        &self,
+        request: Request<PostPaymentRequest>,
+    ) -> Result<Response<PostingSummary>, Status> {
+        let req = request.into_inner();
+        let ctx = self.verify_context(req.context.as_ref())?;
+        let pay_id = Self::parse_uuid("payment_id", &req.payment_id)?;
+
+        let mut rls_tx = RlsTransaction::begin(&self.pool, ctx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let out = post_payment_in_tx(
+            &mut rls_tx,
+            pay_id,
+            &req.idempotency_key,
+            req.post_accounting_gl,
+        )
+        .await
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+
+        rls_tx
+            .commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(PostingSummary {
+            success: true,
+            document_id: out.document_id.to_string(),
+            document_no: out.document_no,
+            new_status: out.new_status,
+            gl_posted: out.gl_posted,
             stock_ledger_entry_ids: Vec::new(),
             gl_entry_ids: out
                 .gl_entry_ids
@@ -456,9 +631,15 @@ impl GlEngineService for EngineState {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let (vouchers, gls) = backfill_invoicing_history_in_tx(&mut rls_tx, from_date, to_date)
-            .await
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let (vouchers, gls) = backfill_invoicing_history_in_tx(
+            &mut rls_tx,
+            from_date,
+            to_date,
+            req.inventory_module_enabled,
+            req.dry_run,
+        )
+        .await
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         if !req.dry_run {
             rls_tx
@@ -561,6 +742,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shared_secret = Arc::new(secret.into_bytes());
 
+    let nats_url =
+        std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4223".to_string());
+    let outbox_notifier = outbox_relay::spawn_background_relay(pool.clone(), nats_url.clone());
+
     let state = EngineState {
         pool: pool.clone(),
         shared_secret: shared_secret.clone(),
@@ -569,13 +754,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_router = http_rpc::build_http_rpc_router(http_rpc::HttpRpcState {
         pool,
         shared_secret,
+        nats_url: Arc::new(nats_url.clone()),
+        outbox_notifier,
+        metrics: Arc::new(http_rpc::RpcMetrics::default()),
     });
     let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
 
     tracing::info!(
-        "ErpQu Core Engine Daemon listening on gRPC {} and Internal HTTP-RPC {}",
+        "ErpQu Core Engine Daemon listening on gRPC {}, Internal HTTP-RPC {}, NATS Outbox Relay -> {}",
         addr,
-        http_addr
+        http_addr,
+        nats_url
     );
 
     let grpc_fut = Server::builder()

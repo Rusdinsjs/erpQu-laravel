@@ -12,6 +12,12 @@ service GlEngineService {
   // using SAP-style Account Determination Matrix or explicit journal lines.
   rpc PostAccountingVoucher(PostAccountingVoucherRequest) returns (PostingSummary);
 
+  // Single-Transaction Atomic Invoice Posting (DRAFT -> POSTED + optional GL inside 1 DB tx).
+  rpc PostInvoice(PostInvoiceRequest) returns (PostingSummary);
+
+  // Single-Transaction Atomic Payment Posting + Invoice Allocation + optional GL inside 1 DB tx.
+  rpc PostPayment(PostPaymentRequest) returns (PostingSummary);
+
   // Atomically creates exact reversing GL entries (`is_reversal = true`) for a cancelled voucher.
   rpc ReverseAccountingVoucher(ReverseAccountingVoucherRequest) returns (PostingSummary);
 
@@ -21,42 +27,59 @@ service GlEngineService {
 }
 
 message DeterminationLineInput {
-  string event_key = 1;         // e.g. "AR_CONTROL", "SALES_REVENUE", "OUTPUT_VAT"
+  string event_key = 1;           // e.g. "AR_CONTROL", "SALES_REVENUE", "OUTPUT_TAX"
   string explicit_account_id = 2; // Empty if resolved via SAP Account Determination Matrix
   string item_category_id = 3;
   string partner_group = 4;
   string warehouse_id = 5;
   string cost_center_id = 6;
-  string party_type = 7;        // "CUSTOMER" | "VENDOR" | "EMPLOYEE" | ""
+  string party_type = 7;          // "CUSTOMER" | "VENDOR" | "EMPLOYEE" | ""
   string party_id = 8;
   Money debit = 9;
   Money credit = 10;
+  string payment_method = 11;
 }
 
 message PostAccountingVoucherRequest {
   RlsContext context = 1;
-  string voucher_doctype = 2;   // e.g. "invoicing.invoice", "invoicing.payment", "accounting.journal"
+  string voucher_doctype = 2;     // e.g. "invoicing.invoice", "invoicing.payment", "accounting.journal"
   string voucher_id = 3;
   string voucher_no = 4;
-  string posting_date = 5;      // YYYY-MM-DD
+  string posting_date = 5;        // YYYY-MM-DD
   string idempotency_key = 6;
   repeated DeterminationLineInput lines = 7;
+}
+
+message PostInvoiceRequest {
+  RlsContext context = 1;
+  string invoice_id = 2;
+  string idempotency_key = 3;
+  bool post_accounting_gl = 4;
+  bool inventory_module_enabled = 5;
+}
+
+message PostPaymentRequest {
+  RlsContext context = 1;
+  string payment_id = 2;
+  string idempotency_key = 3;
+  bool post_accounting_gl = 4;
 }
 
 message ReverseAccountingVoucherRequest {
   RlsContext context = 1;
   string voucher_doctype = 2;
   string voucher_id = 3;
-  string reversal_date = 4;     // YYYY-MM-DD
+  string reversal_date = 4;       // YYYY-MM-DD
   string reason = 5;
   string idempotency_key = 6;
 }
 
 message BackfillInvoicingHistoryRequest {
   RlsContext context = 1;
-  string from_date = 2;         // YYYY-MM-DD
-  string to_date = 3;           // YYYY-MM-DD
+  string from_date = 2;           // YYYY-MM-DD
+  string to_date = 3;             // YYYY-MM-DD
   bool dry_run = 4;
+  bool inventory_module_enabled = 5;
 }
 
 message BackfillInvoicingHistoryResponse {

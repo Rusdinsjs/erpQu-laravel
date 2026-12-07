@@ -15,10 +15,14 @@ final class SalesServiceProvider extends ServiceProvider
         Route::prefix('api/v1/sales')
             ->middleware(['api', 'erpqu.auth', 'erpqu.module:sales'])
             ->group(function (): void {
-                Route::get('/orders', [SalesController::class, 'listOrders']);
-                Route::post('/orders', [SalesController::class, 'createOrder']);
-                Route::get('/orders/{id}', [SalesController::class, 'getOrder']);
-                Route::post('/orders/{id}/approve', [SalesController::class, 'approveOrder']);
+                Route::get('/orders', [SalesController::class, 'listOrders'])
+                    ->middleware(['erpqu.perm:sales.orders.read']);
+                Route::post('/orders', [SalesController::class, 'createOrder'])
+                    ->middleware(['erpqu.perm:sales.orders.write']);
+                Route::get('/orders/{id}', [SalesController::class, 'getOrder'])
+                    ->middleware(['erpqu.perm:sales.orders.read']);
+                Route::post('/orders/{id}/approve', [SalesController::class, 'approveOrder'])
+                    ->middleware(['erpqu.perm:sales.orders.approve']);
             });
     }
 }

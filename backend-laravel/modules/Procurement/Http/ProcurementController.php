@@ -6,8 +6,13 @@ namespace ErpQu\Modules\Procurement\Http;
 
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use ErpQu\Platform\Kernel\AuditLogger;
 use ErpQu\Platform\Kernel\BridgeHookBus;
+use ErpQu\Platform\Kernel\DocumentStateConflictException;
+use ErpQu\Platform\Kernel\Pagination;
+use ErpQu\Platform\Kernel\RustEngineClient;
 use ErpQu\Platform\Kernel\TenantContext;
+use ErpQu\Platform\Kernel\TenantDb;
 use ErpQu\Platform\Master\PricingAndUomService;
 use ErpQu\Platform\Studio\CustomFieldValidator;
 use ErpQu\Platform\Workflow\WorkflowEngineService;
@@ -15,7 +20,6 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use RuntimeException;
 
 /**
  * Standalone Procurement & Landed Cost Module (Ring 2).
@@ -23,44 +27,81 @@ use RuntimeException;
  */
 final class ProcurementController
 {
-    public function listPurchaseOrders(TenantContext $ctx): JsonResponse
+    public function listPurchaseOrders(Request $request, TenantContext $ctx): JsonResponse
     {
-        $rows = DB::select(
-            <<<'SQL'
-            SELECT
-                po.id, po.po_no, po.order_date, po.status, po.receipt_status, po.billing_status,
-                po.vendor_id, p.name AS vendor_name, po.grand_total, po.currency
-            FROM procurement.purchase_orders po
-            JOIN master.partners p ON p.id = po.vendor_id
-            WHERE po.company_id = ?::uuid
-            ORDER BY po.created_at DESC
-            LIMIT 100
-            SQL,
-            [$ctx->companyId]
-        );
+        $pg = Pagination::fromRequest($request, 50, 200);
+        $status = trim((string) $request->query('status', ''));
 
-        return response()->json(['data' => $rows]);
+        [$rows, $total] = TenantDb::transaction($ctx, static function () use ($ctx, $pg, $status): array {
+            $where = 'WHERE po.company_id = ?::uuid';
+            $params = [$ctx->companyId];
+            if ($status !== '') {
+                $where .= ' AND po.status = ?';
+                $params[] = $status;
+            }
+            if ($pg['search'] !== '') {
+                $where .= ' AND (po.po_no ILIKE ? OR p.name ILIKE ?)';
+                $like = '%' . $pg['search'] . '%';
+                $params[] = $like;
+                $params[] = $like;
+            }
+
+            $countRow = DB::selectOne(
+                "SELECT COUNT(*) AS cnt FROM procurement.purchase_orders po JOIN master.partners p ON p.id = po.vendor_id {$where}",
+                $params
+            );
+            $total = (int) ($countRow->cnt ?? 0);
+
+            $rows = DB::select(
+                <<<SQL
+                SELECT
+                    po.id, po.po_no, po.order_date, po.status, po.receipt_status, po.billing_status,
+                    po.vendor_id, p.name AS vendor_name, po.grand_total, po.currency, po.custom_data
+                FROM procurement.purchase_orders po
+                JOIN master.partners p ON p.id = po.vendor_id
+                {$where}
+                ORDER BY po.created_at DESC
+                LIMIT ? OFFSET ?
+                SQL,
+                array_merge($params, [$pg['per_page'], $pg['offset']])
+            );
+
+            return [$rows, $total];
+        });
+
+        return response()->json([
+            'data' => $rows,
+            'meta' => Pagination::meta($pg['page'], $pg['per_page'], $total),
+        ]);
     }
 
     public function getPurchaseOrder(string $id, TenantContext $ctx): JsonResponse
     {
-        $po = DB::selectOne('SELECT * FROM procurement.purchase_orders WHERE company_id = ?::uuid AND id = ?::uuid', [$ctx->companyId, $id]);
-        if ($po === null) {
+        $result = TenantDb::transaction($ctx, static function () use ($id, $ctx): ?array {
+            $po = DB::selectOne('SELECT * FROM procurement.purchase_orders WHERE company_id = ?::uuid AND id = ?::uuid', [$ctx->companyId, $id]);
+            if ($po === null) {
+                return null;
+            }
+            $lines = DB::select(
+                <<<'SQL'
+                SELECT l.*, i.sku, i.name AS item_name, u.code AS uom_code
+                FROM procurement.purchase_order_lines l
+                JOIN master.items i ON i.id = l.item_id
+                JOIN master.uoms u ON u.id = l.uom_id
+                WHERE l.purchase_order_id = ?::uuid
+                ORDER BY l.line_no ASC
+                SQL,
+                [$id]
+            );
+
+            return ['purchase_order' => $po, 'lines' => $lines];
+        });
+
+        if ($result === null) {
             return response()->json(['error' => 'not_found'], 404);
         }
-        $lines = DB::select(
-            <<<'SQL'
-            SELECT l.*, i.sku, i.name AS item_name, u.code AS uom_code
-            FROM procurement.purchase_order_lines l
-            JOIN master.items i ON i.id = l.item_id
-            JOIN master.uoms u ON u.id = l.uom_id
-            WHERE l.purchase_order_id = ?::uuid
-            ORDER BY l.line_no ASC
-            SQL,
-            [$id]
-        );
 
-        return response()->json(['data' => ['purchase_order' => $po, 'lines' => $lines]]);
+        return response()->json(['data' => $result]);
     }
 
     public function createPurchaseOrder(
@@ -84,9 +125,9 @@ final class ProcurementController
             'lines.*.disc_pct' => ['nullable', 'numeric', 'between:0,100'],
         ]);
 
-        return DB::transaction(function () use ($data, $ctx, $pricing, $workflow, $cfValidator): JsonResponse {
+        return TenantDb::transaction($ctx, static function () use ($data, $ctx, $pricing, $workflow, $cfValidator): JsonResponse {
             $branchId = (string) ($data['branch_id'] ?? $ctx->branchId);
-            $branchRow = DB::selectOne('SELECT code FROM kernel.branches WHERE id = ?::uuid', [$branchId]);
+            $branchRow = DB::selectOne('SELECT code FROM kernel.branches WHERE company_id = ?::uuid AND id = ?::uuid', [$ctx->companyId, $branchId]);
             $branchCode = $branchRow !== null ? (string) $branchRow->code : 'HQ';
 
             $poNo = $workflow->nextDocumentNumber($ctx, 'procurement.po', 'PO/{BRANCH}/{YYYY}{MM}/', $branchCode);
@@ -183,6 +224,11 @@ final class ProcurementController
                 );
             }
 
+            AuditLogger::recordInTx($ctx, 'CREATED', 'procurement.po', $poId, [
+                'po_no' => $poNo,
+                'grand_total' => (string) $grandTotalAcc->toScale(4, RoundingMode::HALF_UP),
+            ]);
+
             return response()->json([
                 'data' => [
                     'id' => $poId,
@@ -199,7 +245,7 @@ final class ProcurementController
         TenantContext $ctx,
         WorkflowEngineService $workflow,
     ): JsonResponse {
-        return DB::transaction(function () use ($id, $ctx, $workflow): JsonResponse {
+        return TenantDb::transaction($ctx, static function () use ($id, $ctx, $workflow): JsonResponse {
             $po = DB::selectOne(
                 'SELECT id, po_no, status, grand_total, created_by FROM procurement.purchase_orders WHERE company_id = ?::uuid AND id = ?::uuid FOR UPDATE',
                 [$ctx->companyId, $id]
@@ -208,10 +254,13 @@ final class ProcurementController
                 return response()->json(['error' => 'not_found'], 404);
             }
             if (!in_array((string) $po->status, ['DRAFT', 'PENDING_APPROVAL'], true)) {
-                throw new RuntimeException("PO {$po->po_no} cannot be approved from status {$po->status}.");
+                throw new DocumentStateConflictException(
+                    "PO {$po->po_no} cannot be approved from status {$po->status}.",
+                    'invalid_po_status'
+                );
             }
 
-            // Enforces Maker-Checker SoD (Creator cannot approve own PO!)
+            // Enforces Maker-Checker SoD & Approval Matrix approver_role
             $workflow->recordApprovalDecision(
                 $ctx,
                 'procurement.po',
@@ -223,9 +272,14 @@ final class ProcurementController
             );
 
             DB::update(
-                "UPDATE procurement.purchase_orders SET status = 'APPROVED', approved_by = ?::uuid WHERE id = ?::uuid",
-                [$ctx->actorUserId, $id]
+                "UPDATE procurement.purchase_orders SET status = 'APPROVED', approved_by = ?::uuid WHERE company_id = ?::uuid AND id = ?::uuid",
+                [$ctx->actorUserId, $ctx->companyId, $id]
             );
+
+            AuditLogger::recordInTx($ctx, 'APPROVED', 'procurement.po', $id, [
+                'po_no' => $po->po_no,
+                'grand_total' => (string) $po->grand_total,
+            ]);
 
             return response()->json([
                 'data' => [
@@ -241,6 +295,7 @@ final class ProcurementController
         Request $request,
         TenantContext $ctx,
         WorkflowEngineService $workflow,
+        RustEngineClient $rustEngine,
         BridgeHookBus $hookBus,
     ): JsonResponse {
         $data = $request->validate([
@@ -252,7 +307,7 @@ final class ProcurementController
         ]);
 
         $lcvId = (string) Str::uuid7();
-        $voucherNo = DB::transaction(function () use ($data, $ctx, $workflow, $lcvId): string {
+        $voucherNo = TenantDb::transaction($ctx, static function () use ($data, $ctx, $workflow, $lcvId): string {
             $no = $workflow->nextDocumentNumber($ctx, 'procurement.landed_cost', 'LCV/{YYYY}{MM}/');
             DB::insert(
                 <<<'SQL'
@@ -260,7 +315,7 @@ final class ProcurementController
                     id, tenant_id, company_id, voucher_no, posting_date,
                     allocation_method, total_additional_cost, target_receipt_ids, status
                 )
-                VALUES (?::uuid, ?::uuid, ?::uuid, ?, ?, ?, ?, ?::jsonb, 'POSTED')
+                VALUES (?::uuid, ?::uuid, ?::uuid, ?, ?, ?, ?, ?::jsonb, 'DRAFT')
                 SQL,
                 [
                     $lcvId,
@@ -277,20 +332,33 @@ final class ProcurementController
             return $no;
         });
 
-        //Committed! Now notify `bridge.procure_inventory` to distribute landed cost & run Rust Repost!
+        // Single-Transaction Atomic Rust Executor: 100% append-only SLE adjustment + GL + COGS Repost + POSTED flip!
+        $idemKey = (string) ($request->header('Idempotency-Key') ?: "lcv-post:{$lcvId}");
+        $engineSummary = $rustEngine->postLandedCost($ctx, $lcvId, $idemKey);
+
+        AuditLogger::record($ctx, 'POSTED', 'procurement.landed_cost', $lcvId, [
+            'voucher_no' => $voucherNo,
+            'allocation_method' => $data['allocation_method'] ?? 'BY_VALUE',
+            'total_additional_cost' => (string) $data['total_additional_cost'],
+        ]);
+
+        // Post-commit notification hook for any non-ledger downstream listeners
         $bridgeOutcomes = $hookBus->dispatch('procurement.landed_cost.posted', $ctx, [
             'voucher_id' => $lcvId,
             'voucher_no' => $voucherNo,
             'allocation_method' => $data['allocation_method'] ?? 'BY_VALUE',
             'total_additional_cost' => (string) $data['total_additional_cost'],
             'target_receipt_ids' => $data['target_receipt_ids'],
+            'engine_summary' => $engineSummary,
         ]);
 
         return response()->json([
             'data' => [
                 'id' => $lcvId,
                 'voucher_no' => $voucherNo,
-                'status' => 'POSTED',
+                'status' => $engineSummary['new_status'] ?? 'POSTED',
+                'gl_posted' => (bool) ($engineSummary['gl_posted'] ?? false),
+                'engine_summary' => $engineSummary,
                 'bridge_outcomes' => $bridgeOutcomes,
             ],
         ], 201);

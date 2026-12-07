@@ -1,0 +1,25 @@
+# ============================================================================
+# ErpQu React 19 Frontend / Offline-First PWA — Production Image
+# Build with: --build-arg APP_DIR=apps/web-admin OR APP_DIR=apps/pos-terminal
+# ============================================================================
+FROM node:22-alpine AS builder
+
+ARG APP_DIR=apps/web-admin
+ARG VITE_POS_URL=/pos
+
+WORKDIR /src
+COPY ${APP_DIR}/package.json ${APP_DIR}/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY ${APP_DIR}/ ./
+ENV VITE_POS_URL=${VITE_POS_URL}
+RUN npm run build
+
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+
+COPY deploy/nginx/spa.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder /src/dist /usr/share/nginx/html
+
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1

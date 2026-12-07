@@ -15,14 +15,22 @@ final class InventoryServiceProvider extends ServiceProvider
         Route::prefix('api/v1/inventory')
             ->middleware(['api', 'erpqu.auth', 'erpqu.module:inventory'])
             ->group(function (): void {
-                Route::get('/warehouses', [InventoryController::class, 'listWarehouses']);
-                Route::post('/warehouses', [InventoryController::class, 'createWarehouse']);
-                Route::get('/balances', [InventoryController::class, 'listBalances']);
-                Route::get('/ledger', [InventoryController::class, 'listLedger']);
-                Route::get('/documents', [InventoryController::class, 'listDocuments']);
-                Route::post('/documents', [InventoryController::class, 'createDocument']);
-                Route::post('/documents/{id}/post', [InventoryController::class, 'postDocument']);
-                Route::post('/documents/{id}/reverse', [InventoryController::class, 'reverseDocument']);
+                Route::get('/warehouses', [InventoryController::class, 'listWarehouses'])
+                    ->middleware(['erpqu.perm:inventory.read']);
+                Route::post('/warehouses', [InventoryController::class, 'createWarehouse'])
+                    ->middleware(['erpqu.perm:inventory.warehouses.manage']);
+                Route::get('/balances', [InventoryController::class, 'listBalances'])
+                    ->middleware(['erpqu.perm:inventory.read']);
+                Route::get('/ledger', [InventoryController::class, 'listLedger'])
+                    ->middleware(['erpqu.perm:inventory.read']);
+                Route::get('/documents', [InventoryController::class, 'listDocuments'])
+                    ->middleware(['erpqu.perm:inventory.read']);
+                Route::post('/documents', [InventoryController::class, 'createDocument'])
+                    ->middleware(['erpqu.perm:inventory.documents.write']);
+                Route::post('/documents/{id}/post', [InventoryController::class, 'postDocument'])
+                    ->middleware(['erpqu.perm:inventory.documents.post']);
+                Route::post('/documents/{id}/reverse', [InventoryController::class, 'reverseDocument'])
+                    ->middleware(['erpqu.perm:inventory.documents.post']);
             });
     }
 }

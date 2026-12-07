@@ -25,6 +25,12 @@ Dokumen ini dibaca otomatis oleh Antigravity di setiap sesi dan setiap PC.
 3. **Single-Transaction Ledger Executor:** Laravel mengelola dokumen berstatus `DRAFT` hingga `APPROVED`. Saat dokumen di-`POST`/`SUBMIT`, **Rust Engine** mengeksekusi validasi, mutasi `stock_ledger_entries`, evaluasi *Account Determination Matrix*, penulisan `gl_entries`, dan perubahan status menjadi `POSTED` dalam **satu transaksi PostgreSQL atomik**.
 4. **Fail-Closed Row-Level Security (RLS):** Runtime aplikasi berjalan menggunakan role *least-privilege* `erpqu_app` (`NOSUPERUSER NOBYPASSRLS`). Setiap transaksi wajib memanggil `SELECT kernel.set_rls_context(tenant_id, company_id, branch_id)`.
 
+### Keputusan Arsitektur Permanen Tambahan
+5. **Sandboxed Studio Print Designer (Twig Sandbox):** Template cetak kustom tenant wajib dirender melalui **Twig Sandbox** (`twig/twig` + `SecurityPolicy` whitelist ketat). Dilarang keras mengeksekusi `Blade::render()` dari input user atau database.
+6. **Transport Kanonikal Laravel ↔ Rust (HTTP-RPC + gRPC Sinkron):** HTTP-RPC internal (`engine-daemon`) adalah transport kanonikal Laravel ↔ Rust dengan kontrak payload yang selalu disinkronkan terhadap `contracts/proto/*.proto`; server gRPC/Tonic tetap dipertahankan untuk klien eksternal non-PHP.
+7. **100% Append-Only Immutable Ledger (Gaya SAP):** Tabel `accounting.gl_entries`, `inventory.stock_ledger_entries`, dan `kernel.audit_logs` bersifat 100% *append-only* (role `erpqu_app` tidak memiliki hak `UPDATE`/`DELETE`). Penyesuaian Landed Cost & *backdated valuation repost* wajib dicatat oleh Rust Engine sebagai *adjustment entry* baru + jurnal GL penyesuaian otomatis dalam satu transaksi atomik.
+8. **Konfigurasi Runtime & Multi-Company RBAC Fail-Closed:** Kode runtime Laravel dilarang memanggil `env()` di luar `config/*.php`. Setiap akses API terautentikasi wajib diverifikasi scope `company_id`/`branch_id` dan permission-nya terhadap `kernel.user_role_scopes` & `kernel.roles`.
+
 ## 3. Konvensi Kode & Keamanan
 
 - Ikuti standar PSR-12 untuk PHP/Laravel, idiomatik Rust (`clippy` bersih) untuk `engines-rs/`, dan TypeScript ketat untuk `apps/`.

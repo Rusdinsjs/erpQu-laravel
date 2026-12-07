@@ -6,8 +6,8 @@ namespace ErpQu\Platform\Master;
 
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use ErpQu\Platform\Kernel\BusinessRuleViolationException;
 use Illuminate\Support\Facades\DB;
-use InvalidArgumentException;
 
 /**
  * Multi-UoM Barcode Resolver & Wholesale Tiered Cascading Discount Calculator.
@@ -32,6 +32,7 @@ final class PricingAndUomService
                 i.category_id,
                 i.base_selling_price,
                 i.tax_group_code,
+                COALESCE(t.rate_pct, 0) AS tax_rate_pct,
                 c.uom_id,
                 u.code AS uom_code,
                 c.conversion_factor,
@@ -39,6 +40,7 @@ final class PricingAndUomService
             FROM master.item_uom_conversions c
             JOIN master.items i ON i.id = c.item_id
             JOIN master.uoms u ON u.id = c.uom_id
+            LEFT JOIN master.tax_groups t ON t.tenant_id = i.tenant_id AND t.code = i.tax_group_code
             WHERE c.barcode = ? AND i.is_active = TRUE
             LIMIT 1
             SQL,
@@ -77,7 +79,7 @@ final class PricingAndUomService
     ): array {
         $qty = BigDecimal::of($qtyStr);
         if ($qty->isLessThanOrEqualTo(BigDecimal::zero())) {
-            throw new InvalidArgumentException('Line quantity must be strictly positive.');
+            throw new BusinessRuleViolationException('Line quantity must be strictly positive.', 'invalid_quantity');
         }
 
         $itemRow = DB::selectOne(
@@ -99,7 +101,7 @@ final class PricingAndUomService
         );
 
         if ($itemRow === null || $itemRow->conversion_factor === null) {
-            throw new InvalidArgumentException("UoM {$uomId} is not configured for item {$itemId}.");
+            throw new BusinessRuleViolationException("UoM {$uomId} is not configured for item {$itemId}.", 'uom_not_configured');
         }
 
         $convFactor = BigDecimal::of((string) $itemRow->conversion_factor);

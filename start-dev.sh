@@ -14,8 +14,10 @@ echo "==> [1/5] Starting PostgreSQL 17, Redis 7, NATS JetStream, & FrankenPHP La
 docker compose -f deploy/docker-compose.dev.yml --env-file .env up -d
 
 echo "==> [2/5] Applying Wave-1 SQL Migrations, RLS Security Gate, & Trading Presets..."
+# shellcheck disable=SC1091
+source "${ROOT_DIR}/deploy/scripts/lib-psql.sh"
 ./deploy/scripts/migrate-and-verify.sh
-psql "${MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 -f database/seeds/001_indonesia_retail_dist_preset.sql >/dev/null
+run_psql "${MIGRATION_DATABASE_URL}" -v ON_ERROR_STOP=1 < database/seeds/001_indonesia_retail_dist_preset.sql >/dev/null
 
 echo "==> [3/5] Starting Rust Core Engine Daemon (:50051 gRPC / :50052 HTTP-RPC) & POS Sync Gateway (:8185)..."
 (cd engines-rs && cargo build --bins)

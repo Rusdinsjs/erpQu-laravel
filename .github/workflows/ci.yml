@@ -1,0 +1,219 @@
+name: ErpQu Enterprise CI Quality Gate
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master, develop]
+
+concurrency:
+  group: erpqu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  db-rls-backup-gate:
+    name: PostgreSQL 17 Migrations, RLS, Immutability & Backup/Restore Gate
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: erpqu_migrator
+          POSTGRES_PASSWORD: ci_migrator_secret_password
+          POSTGRES_DB: erpqu_db
+        ports:
+          - 5437:5432
+        options: >-
+          --health-cmd="pg_isready -U erpqu_migrator -d erpqu_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5437
+      DB_NAME: erpqu_db
+      DB_MIGRATE_USER: erpqu_migrator
+      DB_MIGRATE_PASSWORD: ci_migrator_secret_password
+      DB_APP_USER: erpqu_app
+      DB_APP_PASSWORD: ci_app_secret_password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provision least-privilege erpqu_app role
+        run: |
+          PGPASSWORD="${DB_MIGRATE_PASSWORD}" psql -h 127.0.0.1 -p 5437 -U "${DB_MIGRATE_USER}" -d "${DB_NAME}" -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE erpqu_app WITH LOGIN PASSWORD '${DB_APP_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+      - name: Run Migrations & 5/5 Fail-Closed RLS / Append-Only Immutability Assertions
+        run: ./deploy/scripts/migrate-and-verify.sh
+      - name: Verify Monthly Partition Rollover
+        run: ./deploy/scripts/rollover-partitions.sh 18
+      - name: Verify Backup & Restore Drill + Post-Restore RLS Audit
+        run: ./deploy/scripts/verify-backup-restore.sh
+
+  rust-core-gate:
+    name: Rust Core Engines (Clippy, Unit, Concurrency & Live PG17 Integration Tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: erpqu_migrator
+          POSTGRES_PASSWORD: ci_migrator_secret_password
+          POSTGRES_DB: erpqu_db
+        ports:
+          - 5437:5432
+        options: >-
+          --health-cmd="pg_isready -U erpqu_migrator -d erpqu_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5437
+      DB_NAME: erpqu_db
+      DB_MIGRATE_USER: erpqu_migrator
+      DB_MIGRATE_PASSWORD: ci_migrator_secret_password
+      DB_APP_USER: erpqu_app
+      DB_APP_PASSWORD: ci_app_secret_password
+      DATABASE_URL: postgres://erpqu_app:ci_app_secret_password@127.0.0.1:5437/erpqu_db
+      DATABASE_MIGRATE_URL: postgres://erpqu_migrator:ci_migrator_secret_password@127.0.0.1:5437/erpqu_db
+      INTERNAL_RPC_SHARED_SECRET: ci_test_shared_hmac_secret_minimum_32_characters
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-client
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines-rs
+      - name: Prepare PostgreSQL 17 Schema
+        run: |
+          PGPASSWORD="${DB_MIGRATE_PASSWORD}" psql -h 127.0.0.1 -p 5437 -U "${DB_MIGRATE_USER}" -d "${DB_NAME}" -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE erpqu_app WITH LOGIN PASSWORD '${DB_APP_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+          ./deploy/scripts/migrate-and-verify.sh
+      - name: Clippy Strict Lint (-D warnings)
+        working-directory: engines-rs
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust Unit, Ledger Integrity & Concurrency Tests
+        working-directory: engines-rs
+        run: cargo test --workspace
+
+  laravel-dual-engine-gate:
+    name: Laravel 12 PSR-12, Coupling Gate & Live Dual-Engine E2E Suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: erpqu_migrator
+          POSTGRES_PASSWORD: ci_migrator_secret_password
+          POSTGRES_DB: erpqu_db
+        ports:
+          - 5437:5432
+        options: >-
+          --health-cmd="pg_isready -U erpqu_migrator -d erpqu_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6383:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=5
+      nats:
+        image: nats:2.10-alpine
+        ports:
+          - 4223:4222
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5437
+      DB_NAME: erpqu_db
+      DB_MIGRATE_USER: erpqu_migrator
+      DB_MIGRATE_PASSWORD: ci_migrator_secret_password
+      DB_APP_USER: erpqu_app
+      DB_APP_PASSWORD: ci_app_secret_password
+      DATABASE_URL: postgres://erpqu_app:ci_app_secret_password@127.0.0.1:5437/erpqu_db
+      NATS_URL: nats://127.0.0.1:4223
+      INTERNAL_RPC_SHARED_SECRET: ci_test_shared_hmac_secret_minimum_32_characters
+      JWT_SECRET: ci_test_jwt_secret_minimum_32_characters_long
+      ERPQU_ALLOW_DEV_SECRETS: "true"
+      ENGINE_HTTP_RPC_ADDR: 127.0.0.1:50052
+      ENGINE_HTTP_RPC_URL: http://127.0.0.1:50052
+      POS_GATEWAY_PORT: "8185"
+      POS_GATEWAY_URL: http://127.0.0.1:8185
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: pdo_pgsql, pgsql, bcmath, intl, redis
+          coverage: none
+      - name: Install protoc & PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-client
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines-rs
+      - name: Install Laravel dependencies
+        working-directory: backend-laravel
+        run: composer install --no-interaction --prefer-dist
+      - name: Pint PSR-12 Code Style Gate
+        working-directory: backend-laravel
+        run: ./vendor/bin/pint --preset psr12 --test bootstrap/app.php config/erpqu.php routes/api.php routes/console.php platform modules bridges tests/Feature tests/Unit
+      - name: Prepare PostgreSQL & Build Rust Daemons
+        run: |
+          PGPASSWORD="${DB_MIGRATE_PASSWORD}" psql -h 127.0.0.1 -p 5437 -U "${DB_MIGRATE_USER}" -d "${DB_NAME}" -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE erpqu_app WITH LOGIN PASSWORD '${DB_APP_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+          ./deploy/scripts/migrate-and-verify.sh
+          (cd engines-rs && cargo build --bins)
+      - name: Start Rust Daemons & Run Full PHPUnit Dual-Engine Suite
+        working-directory: backend-laravel
+        env:
+          APP_ENV: testing
+          APP_KEY: base64:Y2lfZHVhbF9lbmdpbmVfdGVzdF9rZXlfMzJfYnl0ZXM=
+          CACHE_STORE: redis
+          REDIS_CLIENT: phpredis
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: 6383
+          REDIS_PASSWORD: ""
+          DB_CONNECTION: pgsql
+          DB_USERNAME: erpqu_app
+          DB_PASSWORD: ci_app_secret_password
+          DB_DATABASE: erpqu_db
+        run: |
+          ../engines-rs/target/debug/engine-daemon >/tmp/engine-daemon.log 2>&1 &
+          ../engines-rs/target/debug/pos-sync-gateway >/tmp/pos-gateway.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:50052/health >/dev/null && curl -fsS http://127.0.0.1:8185/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          php artisan config:cache
+          php artisan config:clear
+          ./vendor/bin/phpunit --testdox
+
+  frontend-pwa-gate:
+    name: React 19 Strict TypeScript & Production Vite Builds
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [apps/web-admin, apps/pos-terminal]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+      - name: Install & Build ${{ matrix.app }}
+        working-directory: ${{ matrix.app }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build

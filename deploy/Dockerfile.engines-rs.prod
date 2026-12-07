@@ -1,0 +1,27 @@
+# ============================================================================
+# ErpQu Rust Core Engines (`engine-daemon` & `pos-sync-gateway`) — Production Image
+# ============================================================================
+FROM rust:1.85-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY contracts/ ./contracts/
+COPY engines-rs/ ./engines-rs/
+
+WORKDIR /src/engines-rs
+RUN cargo build --release --locked --bin engine-daemon --bin pos-sync-gateway
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -s /sbin/nologin erpqu
+
+COPY --from=builder /src/engines-rs/target/release/engine-daemon /usr/local/bin/engine-daemon
+COPY --from=builder /src/engines-rs/target/release/pos-sync-gateway /usr/local/bin/pos-sync-gateway
+
+USER erpqu
+EXPOSE 50051 50052 8185
+CMD ["/usr/local/bin/engine-daemon"]

@@ -9,21 +9,28 @@ option php_metadata_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1\\GPBMetadata"
 
 service StockEngineService {
   // Atomically transitions stock_document to POSTED, converts Multi-UoM to Base UoM,
-  // computes FIFO / Moving Average valuation, updates stock_balances, writes stock_ledger_entries,
-  // and optionally posts Perpetual GL Entries if `post_accounting_gl` is enabled by Bridge.
+  // computes FIFO / Moving Average valuation, updates stock_balances, writes append-only
+  // stock_ledger_entries, and optionally posts Perpetual GL Entries if `post_accounting_gl` is enabled.
   rpc PostStockDocument(PostStockDocumentRequest) returns (PostingSummary);
 
-  // Atomically cancels a POSTED stock document with exact stock & GL reversals.
+  // Atomically cancels a POSTED stock document with exact stock, FIFO restoration & GL reversals.
   rpc ReverseStockDocument(ReverseStockDocumentRequest) returns (PostingSummary);
 
-  // Locks items ordered by item_id (deadlock-free) to reserve Available-to-Promise (ATP) stock for Sales Orders.
+  // Locks items deterministically (deadlock-free) to reserve Available-to-Promise (ATP) stock.
   rpc ReserveAtpStock(ReserveAtpStockRequest) returns (ReserveAtpStockResponse);
 
-  // Releases previously reserved stock upon Sales Order cancellation or fulfillment.
+  // Partially or fully fulfills active ATP reservations upon Delivery Order posting.
+  rpc FulfillAtpReservation(FulfillAtpReservationRequest) returns (ReleaseAtpReservationResponse);
+
+  // Releases previously reserved stock upon Sales Order cancellation.
   rpc ReleaseAtpReservation(ReleaseAtpReservationRequest) returns (ReleaseAtpReservationResponse);
 
-  // Executes backdated cost & landed-cost valuation recalculation from `inventory.valuation_repost_queue`.
+  // Executes 100% append-only backdated cost & landed-cost valuation recalculation + COGS GL adjustments.
   rpc RunValuationRepost(RunValuationRepostRequest) returns (RunValuationRepostResponse);
+
+  // Atomically posts a Landed Cost Voucher, appends SLE valuation adjustments, posts Freight Clearing GL,
+  // and reallocates COGS for already-sold units inside ONE PostgreSQL transaction.
+  rpc PostLandedCost(PostLandedCostRequest) returns (PostingSummary);
 }
 
 message PostStockDocumentRequest {
@@ -54,6 +61,13 @@ message ReserveAtpStockRequest {
   string source_doctype = 2; // e.g. "sales.order"
   string source_id = 3;
   repeated AtpLineRequest lines = 4;
+}
+
+message FulfillAtpReservationRequest {
+  RlsContext context = 1;
+  string source_doctype = 2;
+  string source_id = 3;
+  repeated AtpLineRequest delivered_lines = 4;
 }
 
 message ReserveAtpStockResponse {
@@ -89,4 +103,11 @@ message RunValuationRepostRequest {
 message RunValuationRepostResponse {
   uint32 processed_items = 1;
   uint32 recalculated_ledger_rows = 2;
+}
+
+message PostLandedCostRequest {
+  RlsContext context = 1;
+  string voucher_id = 2;
+  string idempotency_key = 3;
+  bool post_accounting_gl = 4;
 }

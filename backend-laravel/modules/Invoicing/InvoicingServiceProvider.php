@@ -15,11 +15,16 @@ final class InvoicingServiceProvider extends ServiceProvider
         Route::prefix('api/v1/invoicing')
             ->middleware(['api', 'erpqu.auth', 'erpqu.module:invoicing'])
             ->group(function (): void {
-                Route::get('/invoices', [InvoicingController::class, 'listInvoices']);
-                Route::post('/invoices', [InvoicingController::class, 'createInvoice']);
-                Route::post('/invoices/{id}/post', [InvoicingController::class, 'postInvoice']);
-                Route::post('/payments', [InvoicingController::class, 'createAndPostPayment']);
-                Route::get('/aging', [InvoicingController::class, 'agingReport']);
+                Route::get('/invoices', [InvoicingController::class, 'listInvoices'])
+                    ->middleware(['erpqu.perm:invoicing.invoices.read']);
+                Route::post('/invoices', [InvoicingController::class, 'createInvoice'])
+                    ->middleware(['erpqu.perm:invoicing.invoices.write']);
+                Route::post('/invoices/{id}/post', [InvoicingController::class, 'postInvoice'])
+                    ->middleware(['erpqu.perm:invoicing.invoices.post']);
+                Route::post('/payments', [InvoicingController::class, 'createAndPostPayment'])
+                    ->middleware(['erpqu.perm:invoicing.payments.post']);
+                Route::get('/aging', [InvoicingController::class, 'agingReport'])
+                    ->middleware(['erpqu.perm:invoicing.invoices.read']);
             });
     }
 }

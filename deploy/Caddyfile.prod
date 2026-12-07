@@ -1,0 +1,25 @@
+{
+	auto_https off
+	admin off
+	frankenphp {
+		num_threads {$FRANKENPHP_NUM_THREADS:4}
+		worker {
+			file /app/public/frankenphp-worker.php
+			num {$FRANKENPHP_WORKERS:2}
+		}
+	}
+}
+
+:8085 {
+	root * /app/public
+	encode zstd br gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	php_server
+}

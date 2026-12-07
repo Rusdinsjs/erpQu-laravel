@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace ErpQu\Platform\Workflow;
 
+use ErpQu\Platform\Kernel\BusinessRuleViolationException;
 use ErpQu\Platform\Kernel\TenantContext;
 use Illuminate\Support\Facades\DB;
-use RuntimeException;
 
 /**
  * Atomic Document Number Generator (`kernel.number_series`) & Maker-Checker Approval Matrix Engine.
@@ -80,9 +80,20 @@ final class WorkflowEngineService
 
         $enforceSod = $rule !== null ? (bool) $rule->enforce_sod : true;
         if ($action === 'APPROVED' && $enforceSod && $creatorUserId === $ctx->actorUserId) {
-            throw new RuntimeException(
-                'Segregation of Duties (SoD) violation: document creator cannot approve their own document.'
+            throw new BusinessRuleViolationException(
+                'Segregation of Duties (SoD) violation: document creator cannot approve their own document.',
+                'sod_violation',
+                ['doctype' => $doctype, 'document_id' => $documentId]
             );
+        }
+
+        if ($action === 'APPROVED' && $rule !== null) {
+            $requiredRole = trim((string) $rule->approver_role);
+            if ($requiredRole !== '' && !$ctx->hasRole($requiredRole)) {
+                throw new \ErpQu\Platform\Kernel\ApprovalAuthorizationException(
+                    "Approval matrix requires role '{$requiredRole}' for {$doctype} step {$stepOrder}."
+                );
+            }
         }
 
         DB::insert(

@@ -1,0 +1,9 @@
+{
+  "name": "ErpQu Retail POS",
+  "short_name": "ErpQu POS",
+  "description": "Offline-First Multi-UoM Retail Cashier Terminal powered by ErpQu Rust POS Gateway",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a"
+}
