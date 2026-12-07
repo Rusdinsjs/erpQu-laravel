@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package erpqu.contracts.v1;
+
+import "common.proto";
+
+option php_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1";
+option php_metadata_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1\\GPBMetadata";
+
+service StockEngineService {
+  // Atomically transitions stock_document to POSTED, converts Multi-UoM to Base UoM,
+  // computes FIFO / Moving Average valuation, updates stock_balances, writes stock_ledger_entries,
+  // and optionally posts Perpetual GL Entries if `post_accounting_gl` is enabled by Bridge.
+  rpc PostStockDocument(PostStockDocumentRequest) returns (PostingSummary);
+
+  // Atomically cancels a POSTED stock document with exact stock & GL reversals.
+  rpc ReverseStockDocument(ReverseStockDocumentRequest) returns (PostingSummary);
+
+  // Locks items ordered by item_id (deadlock-free) to reserve Available-to-Promise (ATP) stock for Sales Orders.
+  rpc ReserveAtpStock(ReserveAtpStockRequest) returns (ReserveAtpStockResponse);
+
+  // Releases previously reserved stock upon Sales Order cancellation or fulfillment.
+  rpc ReleaseAtpReservation(ReleaseAtpReservationRequest) returns (ReleaseAtpReservationResponse);
+
+  // Executes backdated cost & landed-cost valuation recalculation from `inventory.valuation_repost_queue`.
+  rpc RunValuationRepost(RunValuationRepostRequest) returns (RunValuationRepostResponse);
+}
+
+message PostStockDocumentRequest {
+  RlsContext context = 1;
+  string stock_document_id = 2;
+  string idempotency_key = 3;
+  bool post_accounting_gl = 4; // True ONLY when `bridge.inventory_accounting` is active for tenant
+}
+
+message ReverseStockDocumentRequest {
+  RlsContext context = 1;
+  string stock_document_id = 2;
+  string reversal_date = 3; // YYYY-MM-DD
+  string reason = 4;
+  string idempotency_key = 5;
+  bool reverse_accounting_gl = 6;
+}
+
+message AtpLineRequest {
+  string item_id = 1;
+  string warehouse_id = 2;
+  string batch_no = 3;
+  string base_qty_requested = 4;
+}
+
+message ReserveAtpStockRequest {
+  RlsContext context = 1;
+  string source_doctype = 2; // e.g. "sales.order"
+  string source_id = 3;
+  repeated AtpLineRequest lines = 4;
+}
+
+message ReserveAtpStockResponse {
+  bool reserved = 1;
+  string reservation_batch_id = 2;
+  repeated AtpShortageItem shortages = 3;
+}
+
+message AtpShortageItem {
+  string item_id = 1;
+  string warehouse_id = 2;
+  string requested_base_qty = 3;
+  string available_base_qty = 4;
+}
+
+message ReleaseAtpReservationRequest {
+  RlsContext context = 1;
+  string source_doctype = 2;
+  string source_id = 3;
+}
+
+message ReleaseAtpReservationResponse {
+  bool released = 1;
+  uint32 released_line_count = 2;
+}
+
+message RunValuationRepostRequest {
+  RlsContext context = 1;
+  uint32 max_queue_items = 2;
+  bool post_cogs_adjustment_gl = 3;
+}
+
+message RunValuationRepostResponse {
+  uint32 processed_items = 1;
+  uint32 recalculated_ledger_rows = 2;
+}

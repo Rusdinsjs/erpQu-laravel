@@ -1,0 +1,10 @@
+{
+  "id": "bridge.procure_inventory",
+  "name": "Bridge: Procurement <-> Inventory",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["procurement", "inventory"],
+  "provider": "ErpQu\\Bridges\\ProcureInventory\\ProcureInventoryBridgeProvider",
+  "description": "Generates Goods Receipts from approved POs and triggers Rust Backdated Cost Reposting on Landed Cost Vouchers."
+}

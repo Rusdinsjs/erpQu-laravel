@@ -1,0 +1,10 @@
+{
+  "id": "bridge.pos_inventory",
+  "name": "Bridge: POS <-> Inventory",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["pos", "inventory"],
+  "provider": "ErpQu\\Bridges\\PosInventory\\PosInventoryBridgeProvider",
+  "description": "Deducts store-floor stock upon POS transaction sync and flags physical shortage reconciliations."
+}

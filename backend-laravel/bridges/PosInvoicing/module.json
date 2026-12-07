@@ -1,0 +1,10 @@
+{
+  "id": "bridge.pos_invoicing",
+  "name": "Bridge: POS <-> Invoicing",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["pos", "invoicing"],
+  "provider": "ErpQu\\Bridges\\PosInvoicing\\PosInvoicingBridgeProvider",
+  "description": "Generates consolidated AR shift invoices and multi-tender cash/QRIS/EDC payment entries on shift settlement."
+}

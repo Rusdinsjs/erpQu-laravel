@@ -1,0 +1,6 @@
+version: v2
+plugins:
+  - remote: buf.build/grpc/php
+    out: ../backend-laravel/platform/Kernel/Grpc/Generated
+  - remote: buf.build/protocolbuffers/php
+    out: ../backend-laravel/platform/Kernel/Grpc/Generated

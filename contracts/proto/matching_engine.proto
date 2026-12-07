@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package erpqu.contracts.v1;
+
+import "common.proto";
+
+option php_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1";
+option php_metadata_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1\\GPBMetadata";
+
+service MatchingEngineService {
+  // Performs strict 3-Way Match (PO <-> Goods Receipt <-> Vendor Bill) or 2-Way Match
+  // with configurable quantity and unit-price tolerance percentages.
+  rpc ValidatePurchaseMatch(ValidatePurchaseMatchRequest) returns (ValidatePurchaseMatchResponse);
+}
+
+message ValidatePurchaseMatchRequest {
+  RlsContext context = 1;
+  string invoice_id = 2;
+  string purchase_order_id = 3;
+  bool require_goods_receipt = 4; // True when `inventory` module is also active (3-Way Match)
+  string qty_tolerance_pct = 5;   // e.g. "0.00" or "2.50"
+  string price_tolerance_pct = 6; // e.g. "0.00" or "1.00"
+  string submitter_user_id = 7;
+  string approver_user_id = 8;    // Verified for Maker-Checker Segregation of Duties (SoD)
+}
+
+message MatchDiscrepancy {
+  string item_id = 1;
+  string code = 2;                // "QTY_EXCEEDS_RECEIPT" | "PRICE_EXCEEDS_PO" | "SOD_VIOLATION"
+  string message = 3;
+}
+
+message ValidatePurchaseMatchResponse {
+  bool matched = 1;
+  repeated MatchDiscrepancy discrepancies = 2;
+}

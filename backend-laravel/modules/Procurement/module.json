@@ -1,0 +1,10 @@
+{
+  "id": "procurement",
+  "name": "Procurement & Landed Cost",
+  "type": "module",
+  "ring": 2,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Procurement\\ProcurementServiceProvider",
+  "description": "Purchase Requisitions, Purchase Orders, Maker-Checker SoD Approval, and Landed Cost Freight Allocation."
+}

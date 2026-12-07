@@ -1,0 +1,10 @@
+{
+  "id": "invoicing",
+  "name": "Invoicing & AR/AP Billing (Lite)",
+  "type": "module",
+  "ring": 1,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Invoicing\\InvoicingServiceProvider",
+  "description": "Standalone Customer Invoices, Vendor Bills, Credit/Debit Notes, Payment Allocations, and Aging Reports without requiring COA setup."
+}

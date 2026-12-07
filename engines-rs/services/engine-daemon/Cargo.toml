@@ -1,0 +1,26 @@
+[package]
+name = "engine-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+erpqu-db-rls = { workspace = true }
+erpqu-stock-engine = { workspace = true }
+erpqu-gl-engine = { workspace = true }
+erpqu-p2p-matcher = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+sqlx = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+dotenvy = "0.15"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[build-dependencies]
+tonic-build = "0.12"

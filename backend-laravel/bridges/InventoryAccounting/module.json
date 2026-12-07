@@ -1,0 +1,10 @@
+{
+  "id": "bridge.inventory_accounting",
+  "name": "Bridge: Inventory <-> Accounting (Perpetual FI)",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["inventory", "accounting"],
+  "provider": "ErpQu\\Bridges\\InventoryAccounting\\InventoryAccountingBridgeProvider",
+  "description": "Enables Perpetual Inventory Accounting (Stock Asset, GR/IR Clearing, COGS, and Stock Adjustment GL Entries) inside the atomic Rust transaction."
+}

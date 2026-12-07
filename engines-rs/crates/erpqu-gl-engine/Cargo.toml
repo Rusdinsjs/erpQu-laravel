@@ -1,0 +1,15 @@
+[package]
+name = "erpqu-gl-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+erpqu-db-rls = { workspace = true }
+rust_decimal = { workspace = true }
+sqlx = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

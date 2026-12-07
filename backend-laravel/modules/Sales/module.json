@@ -1,0 +1,10 @@
+{
+  "id": "sales",
+  "name": "Sales & Wholesale Distribution",
+  "type": "module",
+  "ring": 1,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Sales\\SalesServiceProvider",
+  "description": "Quotations, B2B Sales Orders, Multi-Tier Wholesale Pricing, Cascading Discounts (5%+2%), and Free Goods."
+}

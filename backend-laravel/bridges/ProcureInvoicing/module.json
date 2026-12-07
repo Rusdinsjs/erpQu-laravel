@@ -1,0 +1,10 @@
+{
+  "id": "bridge.procure_invoicing",
+  "name": "Bridge: Procurement <-> Invoicing",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["procurement", "invoicing"],
+  "provider": "ErpQu\\Bridges\\ProcureInvoicing\\ProcureInvoicingBridgeProvider",
+  "description": "Generates AP Vendor Bills from POs and runs 2-Way / 3-Way Match validation via Rust Matching Engine."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "bridge.sales_invoicing",
+  "name": "Bridge: Sales <-> Invoicing",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["sales", "invoicing"],
+  "provider": "ErpQu\\Bridges\\SalesInvoicing\\SalesInvoicingBridgeProvider",
+  "description": "Enforces customer Credit Limit checks on Sales Orders and generates AR Customer Invoices (DP/Full)."
+}

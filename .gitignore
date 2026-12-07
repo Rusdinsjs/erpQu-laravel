@@ -1,0 +1,31 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Rust
+/engines-rs/target/
+Cargo.lock
+
+# Laravel / PHP
+/backend-laravel/vendor/
+/backend-laravel/node_modules/
+/backend-laravel/storage/*.key
+/backend-laravel/storage/logs/*
+/backend-laravel/bootstrap/cache/*
+
+# Frontend & Mobile
+node_modules/
+dist/
+build/
+.expo/
+.vite/
+
+# Runtime & OS
+.DS_Store
+Thumbs.db
+*.log
+*.sock
+/deploy/volumes/

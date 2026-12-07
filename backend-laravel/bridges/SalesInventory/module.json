@@ -1,0 +1,10 @@
+{
+  "id": "bridge.sales_inventory",
+  "name": "Bridge: Sales <-> Inventory",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["sales", "inventory"],
+  "provider": "ErpQu\\Bridges\\SalesInventory\\SalesInventoryBridgeProvider",
+  "description": "Injects real-time ATP Stock Reservation on Sales Order approval and generates Delivery Orders."
+}

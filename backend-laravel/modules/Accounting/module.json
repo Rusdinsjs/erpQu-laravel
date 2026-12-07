@@ -1,0 +1,10 @@
+{
+  "id": "accounting",
+  "name": "Enterprise Accounting & Controlling (FI/CO)",
+  "type": "module",
+  "ring": 3,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Accounting\\AccountingServiceProvider",
+  "description": "PSAK/IFRS Chart of Accounts, SAP-Style Account Determination Matrix, Partitioned General Ledger, Cost Centers, and Fiscal Period Closing."
+}

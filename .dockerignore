@@ -1,0 +1,7 @@
+engines-rs/target/
+backend-laravel/vendor/
+backend-laravel/node_modules/
+apps/*/node_modules/
+apps/*/dist/
+.git/
+*.log

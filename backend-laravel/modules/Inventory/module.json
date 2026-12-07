@@ -1,0 +1,10 @@
+{
+  "id": "inventory",
+  "name": "Inventory & Multi-UoM Warehouse",
+  "type": "module",
+  "ring": 2,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Inventory\\InventoryServiceProvider",
+  "description": "Hierarchical Warehouses & Bins, Multi-UoM Conversions, Batch/FEFO & Serial Tracking, FIFO/Moving Avg Costing via Rust Engine."
+}

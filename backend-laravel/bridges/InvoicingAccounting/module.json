@@ -1,0 +1,10 @@
+{
+  "id": "bridge.invoicing_accounting",
+  "name": "Bridge: Invoicing <-> Accounting (FI/CO)",
+  "type": "bridge",
+  "auto_install": true,
+  "sellable": false,
+  "requires": ["invoicing", "accounting"],
+  "provider": "ErpQu\\Bridges\\InvoicingAccounting\\InvoicingAccountingBridgeProvider",
+  "description": "Routes AR/AP Invoices and Payments to Rust GL Engine via SAP Account Determination Matrix and supports Historical Backfill."
+}

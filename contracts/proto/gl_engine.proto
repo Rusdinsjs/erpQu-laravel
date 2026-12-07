@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package erpqu.contracts.v1;
+
+import "common.proto";
+
+option php_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1";
+option php_metadata_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1\\GPBMetadata";
+
+service GlEngineService {
+  // Atomically posts an operational voucher (AR Invoice, AP Bill, Payment, Manual Journal)
+  // using SAP-style Account Determination Matrix or explicit journal lines.
+  rpc PostAccountingVoucher(PostAccountingVoucherRequest) returns (PostingSummary);
+
+  // Atomically creates exact reversing GL entries (`is_reversal = true`) for a cancelled voucher.
+  rpc ReverseAccountingVoucher(ReverseAccountingVoucherRequest) returns (PostingSummary);
+
+  // Backfills General Ledger entries from historical `invoicing.invoices` & `payment_entries`
+  // when an SME tenant upgrades by purchasing the `accounting` module.
+  rpc BackfillInvoicingHistory(BackfillInvoicingHistoryRequest) returns (BackfillInvoicingHistoryResponse);
+}
+
+message DeterminationLineInput {
+  string event_key = 1;         // e.g. "AR_CONTROL", "SALES_REVENUE", "OUTPUT_VAT"
+  string explicit_account_id = 2; // Empty if resolved via SAP Account Determination Matrix
+  string item_category_id = 3;
+  string partner_group = 4;
+  string warehouse_id = 5;
+  string cost_center_id = 6;
+  string party_type = 7;        // "CUSTOMER" | "VENDOR" | "EMPLOYEE" | ""
+  string party_id = 8;
+  Money debit = 9;
+  Money credit = 10;
+}
+
+message PostAccountingVoucherRequest {
+  RlsContext context = 1;
+  string voucher_doctype = 2;   // e.g. "invoicing.invoice", "invoicing.payment", "accounting.journal"
+  string voucher_id = 3;
+  string voucher_no = 4;
+  string posting_date = 5;      // YYYY-MM-DD
+  string idempotency_key = 6;
+  repeated DeterminationLineInput lines = 7;
+}
+
+message ReverseAccountingVoucherRequest {
+  RlsContext context = 1;
+  string voucher_doctype = 2;
+  string voucher_id = 3;
+  string reversal_date = 4;     // YYYY-MM-DD
+  string reason = 5;
+  string idempotency_key = 6;
+}
+
+message BackfillInvoicingHistoryRequest {
+  RlsContext context = 1;
+  string from_date = 2;         // YYYY-MM-DD
+  string to_date = 3;           // YYYY-MM-DD
+  bool dry_run = 4;
+}
+
+message BackfillInvoicingHistoryResponse {
+  bool success = 1;
+  uint32 vouchers_processed = 2;
+  uint32 gl_entries_created = 3;
+  repeated string warnings = 4;
+}

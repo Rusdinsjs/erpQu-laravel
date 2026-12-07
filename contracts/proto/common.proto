@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package erpqu.contracts.v1;
+
+option php_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1";
+option php_metadata_namespace = "ErpQu\\Platform\\Kernel\\Grpc\\V1\\GPBMetadata";
+
+// Mandatory security & multi-tenant context injected into PostgreSQL RLS session
+// via `SELECT kernel.set_rls_context(tenant_id, company_id, branch_id)`
+message RlsContext {
+  string tenant_id = 1;
+  string company_id = 2;
+  string branch_id = 3;      // Optional empty string if company-wide
+  string actor_user_id = 4;
+  string request_id = 5;
+  string hmac_signature = 6; // Verified by Rust Engine before opening DB tx
+}
+
+// Exact decimal string representation (parsed directly into 128-bit rust_decimal::Decimal)
+// Never use IEEE-754 float/double for quantities, prices, or financial amounts.
+message Money {
+  string amount = 1;         // e.g. "1250000.5000"
+  string currency = 2;       // ISO-4217 e.g. "IDR", "USD"
+  string exchange_rate = 3;  // e.g. "1.000000" or "15850.000000"
+}
+
+message PostingSummary {
+  bool success = 1;
+  string document_id = 2;
+  string document_no = 3;
+  string new_status = 4;
+  bool gl_posted = 5;
+  repeated string stock_ledger_entry_ids = 6;
+  repeated string gl_entry_ids = 7;
+}

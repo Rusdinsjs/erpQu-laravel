@@ -1,0 +1,10 @@
+{
+  "id": "pos",
+  "name": "Retail Point of Sale (Offline-First)",
+  "type": "module",
+  "ring": 1,
+  "sellable": true,
+  "requires": [],
+  "provider": "ErpQu\\Modules\\Pos\\PosServiceProvider",
+  "description": "Multi-Store Retail POS Terminals, Cashier Shift Settlement, Multi-Tender Payments, and Offline Sync."
+}
